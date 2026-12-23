@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <curl/curl.h>
@@ -359,55 +360,153 @@ static int read_record(FILE *file, char fields[COLUMNS][512]) {
     return 1;
 }
 
-static void print_owner(char fields[COLUMNS][512], int entered_digits) {
-    const char *assignment = fields[1];
-    (void)printf("%s\n  Block:   ", fields[2]);
-    for(int i = 0; assignment[i]; i++) {
-        (void)printf("%s%c", i > 0 && i % 2 == 0 ? ":" : "", assignment[i]);
-    }
-    (void)printf(" (%s, %d bits)\n", fields[0], (int)strlen(assignment) * 4);
-    if(fields[3][0]) {
-        (void)printf("  Address: %s\n", fields[3]);
-    }
-    if(entered_digits < 9 && strcmp(fields[2], "IEEE Registration Authority") == 0) {
-        (void)printf("  This block is divided into smaller ones. Enter the full address to find the owner.\n");
-    }
+// An assigned block. The texts are offsets into owner_text, which moves as it grows.
+struct Owner {
+    char prefix[MAC_DIGITS + 1];
+    size_t position; // in the files, to keep that order for owners of the same block
+    size_t registry;
+    size_t name;
+    size_t address;
+};
+
+static struct Owner *owners = NULL;
+static size_t owner_count = 0;
+static char *owner_text = NULL;
+static size_t owner_text_length = 0;
+
+static int compare_owners(const void *a, const void *b) {
+    const struct Owner *first = a;
+    const struct Owner *second = b;
+    int order = strcmp(first->prefix, second->prefix);
+    return order != 0 ? order : (first->position > second->position) - (first->position < second->position);
 }
 
-// Print every owner of a prefix of the given length. Returns how many there are, or
-// -1 if a file could not be read.
-static int print_owners(const char *digits, int entered_digits, int prefix_digits) {
-    int found = 0;
+// Make room for one more item in an array that doubles in size. Returns 0 if there
+// is not enough memory.
+static int make_room(void **items, size_t *capacity, size_t needed, size_t item_size) {
+    if(needed <= *capacity) {
+        return 1;
+    }
+    size_t larger = *capacity ? *capacity : 65536;
+    while(larger < needed) {
+        larger *= 2;
+    }
+    void *moved = realloc(*items, larger * item_size);
+    if(!moved) {
+        (void)fprintf(stderr, "Not enough memory\n");
+        return 0;
+    }
+    *items = moved;
+    *capacity = larger;
+    return 1;
+}
+
+static size_t add_text(const char *text) {
+    size_t start = owner_text_length;
+    size_t size = strlen(text) + 1;
+    memcpy(owner_text + start, text, size);
+    owner_text_length += size;
+    return start;
+}
+
+// Read all downloaded files into memory. Returns 0 on success.
+static int load_owners(void) {
+    size_t owner_capacity = 0;
+    size_t text_capacity = 0;
+    char fields[COLUMNS][512];
+    // A missing file could hide the real owner, so all of them are required
     for(size_t i = 0; i < sizeof(registries) / sizeof(registries[0]); i++) {
-        char fields[COLUMNS][512];
-        if(registries[i].digits != prefix_digits || entered_digits < prefix_digits) {
-            continue;
+        const char *filename = registries[i].filename;
+        if(!is_registry_csv(filename)) {
+            (void)fprintf(stderr, "%s: missing or damaged. Run the program without --lookup to download it.\n",
+                          filename);
+            return 1;
         }
-        FILE *file = fopen(registries[i].filename, "rb");
+        FILE *file = fopen(filename, "rb");
         if(!file) {
-            perror(registries[i].filename);
-            return -1;
+            perror(filename);
+            return 1;
         }
         while(read_record(file, fields)) {
-            if(strlen(fields[1]) == (size_t)prefix_digits &&
-               strncmp(fields[1], digits, (size_t)prefix_digits) == 0) {
-                print_owner(fields, entered_digits);
-                found++;
+            if(strlen(fields[1]) != (size_t)registries[i].digits) {
+                continue; // the header
             }
+            if(!make_room((void **)&owners, &owner_capacity, owner_count + 1, sizeof(*owners)) ||
+               !make_room((void **)&owner_text, &text_capacity, owner_text_length + sizeof(fields), 1)) {
+                (void)fclose(file);
+                return 1;
+            }
+            struct Owner *owner = &owners[owner_count];
+            (void)strcpy(owner->prefix, fields[1]);
+            owner->position = owner_count++;
+            owner->registry = add_text(fields[0]);
+            owner->name = add_text(fields[2]);
+            owner->address = add_text(fields[3]);
         }
         int read_failed = ferror(file);
         (void)fclose(file);
         if(read_failed) {
-            (void)fprintf(stderr, "%s: could not read the file\n", registries[i].filename);
-            return -1;
+            (void)fprintf(stderr, "%s: could not read the file\n", filename);
+            return 1;
         }
+    }
+    qsort(owners, owner_count, sizeof(*owners), compare_owners);
+    return 0;
+}
+
+static void print_owner(const struct Owner *owner, int entered_digits) {
+    const char *name = owner_text + owner->name;
+    const char *address = owner_text + owner->address;
+    (void)printf("%s\n  Block:   ", name);
+    for(int i = 0; owner->prefix[i]; i++) {
+        (void)printf("%s%c", i > 0 && i % 2 == 0 ? ":" : "", owner->prefix[i]);
+    }
+    (void)printf(" (%s, %d bits)\n", owner_text + owner->registry, (int)strlen(owner->prefix) * 4);
+    if(address[0]) {
+        (void)printf("  Address: %s\n", address);
+    }
+    if(entered_digits < 9 && strcmp(name, "IEEE Registration Authority") == 0) {
+        (void)printf("  This block is divided into smaller ones. Enter the full address to find the owner.\n");
+    }
+}
+
+// Print an empty line between the results of several addresses
+static void separate_results(void) {
+    static int first = 1;
+    if(!first) {
+        (void)printf("\n");
+    }
+    first = 0;
+}
+
+// Print every owner of the block with this prefix, below the heading if there is one.
+// Returns how many there are.
+static int print_owners(const char *prefix, int entered_digits, const char *heading) {
+    // Find the first owner that does not sort before the prefix
+    size_t low = 0;
+    size_t high = owner_count;
+    while(low < high) {
+        size_t middle = low + (high - low) / 2;
+        if(strcmp(owners[middle].prefix, prefix) < 0) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    int found = 0;
+    for(; low < owner_count && strcmp(owners[low].prefix, prefix) == 0; low++) {
+        if(found++ == 0 && heading) {
+            separate_results();
+            (void)printf("%s\n", heading);
+        }
+        print_owner(&owners[low], entered_digits);
     }
     return found;
 }
 
-// Show who a MAC address is registered to, using the downloaded files.
+// Show who a MAC address is registered to. The heading is printed above the owner.
 // Returns 0 if it was found, 1 if not and 2 on an error, like grep.
-static int lookup(const char *text) {
+static int lookup(const char *text, const char *heading) {
     static const int lengths[] = {9, 7, 6}; // small blocks lie inside larger ones
     static const char hex[] = "0123456789ABCDEF";
     char digits[MAC_DIGITS + 1];
@@ -416,22 +515,18 @@ static int lookup(const char *text) {
         (void)fprintf(stderr, "Not a MAC address, or shorter than %d digits: %s\n", MIN_DIGITS, text);
         return 2;
     }
-    // A missing file could hide the real owner, so all of them are required
-    for(size_t i = 0; i < sizeof(registries) / sizeof(registries[0]); i++) {
-        if(!is_registry_csv(registries[i].filename)) {
-            (void)fprintf(stderr, "%s: missing or damaged. Run the program without --lookup to download it.\n",
-                          registries[i].filename);
-            return 2;
-        }
-    }
 
     // The last two bits of the first byte mark group and locally administered addresses
     unsigned int flags = (unsigned int)(strchr(hex, digits[1]) - hex);
     for(;;) {
         for(size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
-            int found = print_owners(digits, count, lengths[i]);
-            if(found != 0) {
-                return found > 0 ? 0 : 2;
+            char prefix[MAC_DIGITS + 1];
+            if(count < lengths[i]) {
+                continue;
+            }
+            (void)snprintf(prefix, sizeof(prefix), "%.*s", lengths[i], digits);
+            if(print_owners(prefix, count, heading) > 0) {
+                return 0;
             }
         }
         if((flags & 1U) == 0) {
@@ -442,12 +537,80 @@ static int lookup(const char *text) {
         digits[1] = hex[flags];
     }
 
+    if(heading) {
+        separate_results();
+    }
     if(flags & 2U) {
         (void)printf("%s is not registered. It is a locally administered address, such as a randomized one.\n", text);
     } else {
         (void)printf("%s is not registered.\n", text);
     }
     return 1;
+}
+
+// Look up one of several addresses. The result only ever gets worse.
+static void lookup_next(const char *text, int *result) {
+    int status = lookup(text, text);
+    if(status > *result) {
+        *result = status;
+    }
+}
+
+// Look up the addresses on standard input, one per line
+static void lookup_lines(int *result) {
+    char line[256];
+    size_t length = 0;
+    int c;
+    do {
+        c = getchar();
+        if(c != '\n' && c != EOF) {
+            if(c < 0x20 || c == 0x7f) {
+                c = ' ';
+            }
+            if(length < sizeof(line) - 1) {
+                if(length > 0 || c != ' ') { // skip leading spaces
+                    line[length++] = (char)c;
+                }
+            } else if(c != ' ') {
+                // Too long. The dots mark the cut and make sure that it is not a valid address.
+                (void)strcpy(line + sizeof(line) - 4, "...");
+            }
+            continue;
+        }
+        while(length > 0 && line[length - 1] == ' ') {
+            length--;
+        }
+        line[length] = '\0';
+        if(length > 0) {
+            lookup_next(line, result);
+        }
+        length = 0;
+    } while(c != EOF);
+    if(ferror(stdin)) {
+        perror("Standard input");
+        *result = 2;
+    }
+}
+
+// Look up all given addresses, where "-" stands for those on standard input
+static int lookup_all(char *addresses[], int count) {
+    int result = 0;
+    if(load_owners() != 0) {
+        result = 2;
+    } else if(count == 1 && strcmp(addresses[0], "-") != 0) {
+        result = lookup(addresses[0], NULL);
+    } else {
+        for(int i = 0; i < count; i++) {
+            if(strcmp(addresses[i], "-") == 0) {
+                lookup_lines(&result);
+            } else {
+                lookup_next(addresses[i], &result);
+            }
+        }
+    }
+    free(owners);
+    free(owner_text);
+    return result;
 }
 
 static CURL *create_session(void) {
@@ -478,7 +641,7 @@ static CURL *create_session(void) {
 static void print_usage(FILE *output, const char *program) {
     (void)fprintf(output,
                   "Usage: %s [--dir FOLDER] [--force] [--base-url URL]\n"
-                  "       %s [--dir FOLDER] --lookup MAC\n"
+                  "       %s [--dir FOLDER] --lookup MAC...\n"
                   "       %s --help | --version\n",
                   program, program, program);
 }
@@ -489,17 +652,19 @@ static void print_help(const char *program) {
                  "Downloads the IEEE registries of MAC address blocks, or shows who a MAC address\n"
                  "is registered to.\n"
                  "\n"
-                 "  --dir FOLDER    keep the files in this folder instead of the current one\n"
-                 "  --force         download files again that have not changed\n"
-                 "  --base-url URL  download from a mirror (default: " DEFAULT_BASE_URL ")\n"
-                 "  --lookup MAC    show the owner of an address, using the downloaded files\n"
-                 "  --help          show this help\n"
-                 "  --version       show the version\n");
+                 "  --dir FOLDER     keep the files in this folder instead of the current one\n"
+                 "  --force          download files again that have not changed\n"
+                 "  --base-url URL   download from a mirror (default: " DEFAULT_BASE_URL ")\n"
+                 "  --lookup MAC...  show the owners of addresses, using the downloaded files\n"
+                 "                   (- reads addresses from standard input, one per line)\n"
+                 "  --help           show this help\n"
+                 "  --version        show the version\n");
 }
 
 int main(int argc, char *argv[]) {
     const char *folder = NULL;
-    const char *address = NULL;
+    char **addresses = NULL;
+    int address_count = 0;
     const char *base_url = DEFAULT_BASE_URL;
     int count = sizeof(registries) / sizeof(registries[0]);
     int failed = 0;
@@ -525,14 +690,19 @@ int main(int argc, char *argv[]) {
             downloads_only = 1;
         } else if(strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
             folder = argv[++i];
-        } else if(strcmp(argv[i], "--lookup") == 0 && i + 1 < argc && !address) {
-            address = argv[++i];
+        } else if(strcmp(argv[i], "--lookup") == 0 && !addresses) {
+            // All arguments up to the next option are addresses
+            addresses = &argv[i + 1];
+            while(i + 1 < argc && strncmp(argv[i + 1], "--", 2) != 0) {
+                address_count++;
+                i++;
+            }
         } else {
             print_usage(stderr, argv[0]);
             return 2;
         }
     }
-    if(address && downloads_only) {
+    if(addresses && (address_count == 0 || downloads_only)) {
         print_usage(stderr, argv[0]);
         return 2;
     }
@@ -540,8 +710,8 @@ int main(int argc, char *argv[]) {
         perror(folder);
         return 2;
     }
-    if(address) {
-        return lookup(address);
+    if(addresses) {
+        return lookup_all(addresses, address_count);
     }
 
     // The registry paths start with a slash

@@ -79,10 +79,10 @@ class DownloaderTest(unittest.TestCase):
         self.directory = directory.name
         self.base_url = f"http://127.0.0.1:{self.server.server_port}"
 
-    def run_tool(self, *args):
+    def run_tool(self, *args, input=None):
         return subprocess.run(
             [BINARY, *(args or ("--base-url", self.base_url))],
-            cwd=self.directory, capture_output=True, text=True, timeout=30,
+            cwd=self.directory, capture_output=True, text=True, timeout=30, input=input,
         )
 
     def start_paused_run(self):
@@ -278,8 +278,8 @@ class DownloaderTest(unittest.TestCase):
                 self.assertEqual(os.listdir(self.directory), ["oui.csv"])
                 self.assertEqual(self.read("oui.csv"), b"previous data")
 
-    def lookup(self, address, code=0):
-        """Look up an address in a small copy of the registries."""
+    def run_lookup(self, *addresses, input=None):
+        """Look up addresses in a small copy of the registries."""
         files = {
             "oui.csv": b'MA-L,286FB9,"Nokia Shanghai Bell Co., Ltd.","No.388 Ning Qiao Road,Shanghai "\r\n'
                        b"MA-L,C85CE2,IEEE Registration Authority,445 Hoes Lane\r\n"
@@ -294,9 +294,13 @@ class DownloaderTest(unittest.TestCase):
         }
         for name, rows in files.items():
             self.write(name, HEADER + rows)
-        result = self.run_tool("--lookup", address)
-        self.assertEqual(result.returncode, code, result)
+        result = self.run_tool("--lookup", *addresses, input=input)
         self.assertEqual(self.server.checks + self.server.requests, [])
+        return result
+
+    def lookup(self, address, code=0):
+        result = self.run_lookup(address)
+        self.assertEqual(result.returncode, code, result)
         return result.stderr if code == 2 else result.stdout
 
     def test_lookup_accepts_every_notation(self):
@@ -342,6 +346,40 @@ class DownloaderTest(unittest.TestCase):
 
     def test_lookup_cleans_the_data(self):
         self.assertTrue(self.lookup("00:00:5E").startswith('The "ICANN" Team [31m\n'))
+
+    def test_lookup_of_several_addresses(self):
+        result = self.run_lookup("EA:27:01:00:00:00", "080030000001", "AC:DE:48:00:00:00", "EA2701")
+        self.assertEqual((result.returncode, result.stderr), (1, ""))
+        acce = "ACCE Technology Corp.\n  Block:   EA:27:01 (CID, 24 bits)\n  Address: Hsinchu\n"
+        self.assertEqual(result.stdout, (
+            f"EA:27:01:00:00:00\n{acce}\n"
+            "080030000001\nNETWORK RESEARCH CORPORATION\n  Block:   08:00:30 (MA-L, 24 bits)\n"
+            "CERN\n  Block:   08:00:30 (MA-L, 24 bits)\n\n"
+            "AC:DE:48:00:00:00 is not registered.\n\n"
+            f"EA2701\n{acce}"))
+        self.assertEqual(self.run_lookup("EA2701", "286FB9").returncode, 0)
+
+    def test_lookup_continues_after_an_invalid_address(self):
+        result = self.run_lookup("AC:DE:48:00:00:00", "nonsense", "EA2701")
+        self.assertEqual(result.returncode, 2, result)
+        self.assertIn("Not a MAC address, or shorter than 6 digits: nonsense\n", result.stderr)
+        self.assertIn("EA2701\nACCE", result.stdout)
+
+    def test_lookup_reads_addresses_from_standard_input(self):
+        expected = self.run_lookup("EA2701", "286FB9").stdout
+        for lines in ("EA2701\n286FB9\n", "EA2701\n286FB9", "\n  EA2701 \t\n\n 286FB9\n\n"):
+            with self.subTest(lines=lines):
+                result = self.run_lookup("-", input=lines)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, expected, ""))
+        self.assertEqual(self.run_lookup("EA2701", "-", input="286FB9").stdout, expected)
+        self.assertEqual(self.run_lookup("-", input="").returncode, 0)
+
+        result = self.run_lookup("-", input="EA2701" + " " * 300 + "x\n" + "E" * 5000 + "\n\x1b[31m\n286FB9\n")
+        self.assertEqual(result.returncode, 2, result)
+        self.assertEqual(result.stderr.count("Not a MAC address"), 3, result.stderr)
+        self.assertEqual(result.stdout, expected.split("\n\n")[1])
+        self.assertEqual(self.run_lookup("-", input="EA2701" + " " * 5000).returncode, 0)
+        self.assertNotIn("\x1b", result.stderr)
 
     def test_lookup_needs_every_file(self):
         self.run_tool()
