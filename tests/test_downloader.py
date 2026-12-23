@@ -117,6 +117,14 @@ class DownloaderTest(unittest.TestCase):
         self.assertIn("could not replace", result.stderr)
         self.assertEqual(sorted(os.listdir(self.directory)), sorted(PATHS.values()))
 
+    def test_reports_the_version_it_sends(self):
+        result = self.run_tool("--version")
+        self.assertEqual(result.returncode, 0)
+        self.assertRegex(result.stdout, r"^ieee_oui_downloader \d+\.\d+\.\d+\n$")
+        version = result.stdout.split()[1]
+        self.run_tool()
+        self.assertTrue(self.server.user_agents[0].startswith(f"ieee_oui_downloader/{version} "))
+
     def test_unknown_arguments_show_usage(self):
         result = self.run_tool("--help")
         self.assertEqual(result.returncode, 2)

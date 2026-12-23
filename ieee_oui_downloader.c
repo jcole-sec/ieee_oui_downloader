@@ -5,9 +5,10 @@
 #include <windows.h>
 #endif
 
+#define VERSION "1.1.0"
 #define DEFAULT_BASE_URL "https://standards-oui.ieee.org"
 // IEEE rejects requests with a generic libcurl user agent (HTTP 418)
-#define USER_AGENT "ieee_oui_downloader/1.1 (+https://github.com/jcole-sec/ieee_oui_downloader)"
+#define USER_AGENT "ieee_oui_downloader/" VERSION " (+https://github.com/jcole-sec/ieee_oui_downloader)"
 // Every IEEE registry file starts with this header
 #define CSV_HEADER "Registry,Assignment,"
 
@@ -118,10 +119,14 @@ int main(int argc, char *argv[]) {
     int count = sizeof(registries) / sizeof(registries[0]);
     int failed = 0;
 
+    if(argc == 2 && strcmp(argv[1], "--version") == 0) {
+        (void)printf("ieee_oui_downloader %s\n", VERSION);
+        return 0;
+    }
     if(argc == 3 && strcmp(argv[1], "--base-url") == 0) {
         base_url = argv[2];
     } else if(argc != 1) {
-        (void)fprintf(stderr, "Usage: %s [--base-url URL]\n", argv[0]);
+        (void)fprintf(stderr, "Usage: %s [--base-url URL | --version]\n", argv[0]);
         return 2;
     }
 
