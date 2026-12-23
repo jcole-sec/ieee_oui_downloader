@@ -3,7 +3,10 @@
 Usage: python3 tests/test_downloader.py [path to ieee_oui_downloader]
 """
 
+import csv
 import http.server
+import io
+import json
 import os
 import signal
 import subprocess
@@ -398,7 +401,8 @@ class DownloaderTest(unittest.TestCase):
 
     def test_unknown_arguments_show_usage(self):
         for arguments in (["--unknown"], ["--dir"], ["--lookup"], ["--base-url"], ["--help", "--force"],
-                          ["--lookup", "286FB9", "--force"], ["--lookup", "286FB9", "--lookup", "286FB9"]):
+                          ["--lookup", "286FB9", "--force"], ["--format", "csv"],
+                          ["--format"], ["--format", "xml", "--lookup", "286FB9"], ["--lookup", "286FB9", "--lookup", "286FB9"]):
             with self.subTest(arguments=arguments):
                 result = self.run_tool(*arguments)
                 self.assertEqual(result.returncode, 2)
@@ -409,8 +413,66 @@ class DownloaderTest(unittest.TestCase):
     def test_help_describes_every_option(self):
         result = self.run_tool("--help")
         self.assertEqual((result.returncode, result.stderr), (0, ""))
-        for option in ("--dir", "--force", "--base-url", "--lookup", "--help", "--version"):
+        for option in ("--dir", "--force", "--base-url", "--lookup", "--format", "--help", "--version"):
             self.assertRegex(result.stdout, rf"(?m)^  {option}\b.*  \S")
+
+    def test_lookup_results_as_csv_and_json(self):
+        nokia = ["found", "28:6F:B9", "24", "MA-L", "Nokia Shanghai Bell Co., Ltd.", "No.388 Ning Qiao Road,Shanghai"]
+        none = [""] * 5
+        expected = [
+            ["286fb9123456"] + nokia,
+            ["08:00:30:00:00:01", "found", "08:00:30", "24", "MA-L", "NETWORK RESEARCH CORPORATION", ""],
+            ["08:00:30:00:00:01", "found", "08:00:30", "24", "MA-L", "CERN", ""],
+            ["C85CE2", "divided", "C8:5C:E2", "24", "MA-L", "IEEE Registration Authority", "445 Hoes Lane"],
+            ["40D8550D7123", "found", "40:D8:55:0D:7", "36", "IAB", "Avant Technologies", "Caguas"],
+            ["00005E", "found", "00:00:5E", "24", "MA-L", 'The "ICANN" Team [31m', ""],
+            ["000000000000", "not registered"] + none,
+            ["020000000001", "locally administered"] + none,
+            ['a "b", \\c', "invalid"] + none,
+        ]
+        addresses = list(dict.fromkeys(row[0] for row in expected))
+        for source, input in ((addresses, None), (["-"], "\n".join(addresses))):
+            with self.subTest(source=source):
+                result = self.run_lookup(*source, "--format", "csv", input=input)
+                self.assertEqual(result.returncode, 2, "one address is not valid")
+                self.assertIn("Not a MAC address", result.stderr)
+                rows = list(csv.reader(io.StringIO(result.stdout), strict=True))
+                self.assertEqual(rows, [["entered", "status", "block", "bits", "registry", "owner", "address"]] + expected)
+
+                result = self.run_lookup(*source, "--format", "json", input=input)
+                self.assertEqual(result.returncode, 2)
+                objects = json.loads(result.stdout)
+                self.assertEqual(objects, [dict(zip(rows[0], [
+                    int(value) if name == "bits" and value else value or None for name, value in zip(rows[0], row)
+                ])) for row in expected])
+
+        for address, code in (("286FB9", 0), ("000000", 1)):
+            self.assertEqual(self.run_lookup(address, "--format", "json").returncode, code)
+        self.assertEqual(self.run_lookup("-", "--format", "json", input="").stdout, "[]\n")
+        self.assertEqual(self.run_lookup("286FB9", "--format", "text").stdout, self.lookup("286FB9"))
+
+    def test_lookup_results_are_always_valid_text(self):
+        # Truncated, overlong, surrogate and too large characters, control characters, and valid ones
+        raw = (b"\xc3\n\xc0\xaf\n\xed\xa0\x80\n\xf5\x80\x80\x80\n\xf4\x90\x80\x80\n\xe0\x80\x80\n\xf0\x80\x80\x80\n"
+               b"\x01x\x1b\n\xc3\xa9\n\xe2\x82\xac\n\xf0\x9f\x98\x80\n")
+        bad = "\ufffd"
+        expected = [bad, bad * 2, bad * 3, bad * 4, bad * 4, bad * 3, bad * 4, "x", "\u00e9", "\u20ac", "\U0001f600"]
+        self.run_lookup("286FB9")  # writes the files
+        for name, read in (("json", lambda text: [row["entered"] for row in json.loads(text)]),
+                           ("csv", lambda text: [row[0] for row in csv.reader(io.StringIO(text))][1:])):
+            result = subprocess.run([BINARY, "--format", name, "--lookup", "-"], input=raw,
+                                    capture_output=True, cwd=self.directory, timeout=60)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(read(result.stdout.decode("utf-8")), expected)
+
+    @unittest.skipUnless(os.path.exists("/dev/full"), "needs /dev/full")
+    def test_results_that_cannot_be_written_are_an_error(self):
+        self.run_lookup("286FB9")  # writes the files
+        with open("/dev/full", "wb") as full:
+            result = subprocess.run([BINARY, "--lookup", "286FB9"], stdout=full, stderr=subprocess.PIPE,
+                                    cwd=self.directory, timeout=60)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"Standard output", result.stderr)
 
     def test_files_can_be_kept_in_another_folder(self):
         folder = os.path.join(self.directory, "registries")

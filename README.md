@@ -52,6 +52,16 @@ Several addresses can be looked up at once. With `-`, they are read from standar
 
 Each address is then shown above its owner. The exit code is 2 if there was any error, otherwise 1 if any address was not found.
 
+For other programs, `--format csv` or `--format json` prints one row or object per owner:
+```
+$ ./ieee_oui_downloader --format csv --lookup 28:6F:B9:12:34:56 02:00:00:00:00:01
+entered,status,block,bits,registry,owner,address
+"28:6F:B9:12:34:56","found","28:6F:B9",24,"MA-L","Nokia Shanghai Bell Co., Ltd.","No.388 Ning Qiao Road,Jin Qiao Pudong Shanghai Shanghai   CN 201206"
+"02:00:00:00:00:01","locally administered",,,,,
+```
+
+The status is `found`, `not registered`, `locally administered` (such as a randomized address), `divided` (the block is divided into smaller ones, enter the full address) or `invalid`. The exit codes are the same as without `--format`.
+
 To keep the files in another folder, which must exist (this also works with `--lookup`):
 ```
 ./ieee_oui_downloader --dir /var/lib/oui
