@@ -14,6 +14,8 @@ Each file is checked before it replaces an existing copy. If a download fails, t
 
 Temporary failures, such as a dropped connection or a busy server, are retried up to two times.
 
+Files that have not changed since the last run are not downloaded again. To recognize them, each file gets the modification time reported by the server instead of the time of the download. Use `--force` to download everything again.
+
 Note: need to have libcurl installed for compilation
 
 Compile:
