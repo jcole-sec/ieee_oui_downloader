@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 BINARY = os.path.abspath(sys.argv.pop(1) if len(sys.argv) > 1 else "ieee_oui_downloader")
@@ -26,7 +27,9 @@ HEADER = b"Registry,Assignment,Organization Name,Organization Address\r\n"
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.server.user_agents.append(self.headers.get("User-Agent", ""))
-        status, headers, body = self.server.responses[self.path]
+        self.server.requests.append(self.path)
+        failures = self.server.failures.get(self.path)
+        status, headers, body = failures.pop(0) if failures else self.server.responses[self.path]
         self.send_response(status)
         for name, value in {"Content-Length": str(len(body)), **headers}.items():
             self.send_header(name, value)
@@ -50,6 +53,8 @@ class DownloaderTest(unittest.TestCase):
     def setUp(self):
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.user_agents = []
+        self.server.requests = []
+        self.server.failures = {}  # responses to send for a path before the normal one
         self.server.pauses = {}  # called once, halfway through the next response for a path
         self.server.responses = {
             path: (200, {}, HEADER + name.encode() + b"\r\n") for path, name in PATHS.items()
@@ -118,6 +123,7 @@ class DownloaderTest(unittest.TestCase):
 
     def test_http_error_keeps_existing_file(self):
         self.assert_oui_rejected((418, {}, b"<html>blocked</html>"))
+        self.assertEqual(self.server.requests.count("/oui/oui.csv"), 1, "retried a lasting error")
 
     def test_error_page_keeps_existing_file(self):
         self.assert_oui_rejected((200, {}, b"<html>maintenance</html>"))
@@ -127,6 +133,34 @@ class DownloaderTest(unittest.TestCase):
 
     def test_truncated_download_keeps_existing_file(self):
         self.assert_oui_rejected((200, {"Content-Length": "5000"}, HEADER))
+        self.assertEqual(self.server.requests.count("/oui/oui.csv"), 3)
+
+    def test_temporary_failure_is_retried(self):
+        self.server.failures["/oui/oui.csv"] = [(503, {}, b"busy")]
+        result = self.run_tool()
+        self.assertEqual(result.returncode, 0, result)
+        self.assertIn("oui.csv: trying again in 2 seconds", result.stderr)
+        self.assertEqual(self.read("oui.csv"), HEADER + b"oui.csv\r\n")
+        self.assertEqual(self.server.requests.count("/oui/oui.csv"), 2)
+
+    def test_waits_as_long_as_the_server_asks(self):
+        self.server.failures["/oui/oui.csv"] = [(429, {"Retry-After": "3"}, b"")]
+        started = time.monotonic()
+        result = self.run_tool()
+        self.assertEqual(result.returncode, 0, result)
+        self.assertGreaterEqual(time.monotonic() - started, 3)
+
+    def test_long_requested_delay_is_not_retried(self):
+        self.assert_oui_rejected((503, {"Retry-After": "3600"}, b""))
+        self.assertEqual(self.server.requests.count("/oui/oui.csv"), 1)
+
+    def test_outage_does_not_delay_every_file(self):
+        for path in PATHS:
+            self.server.responses[path] = (503, {}, b"")
+        result = self.run_tool()
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn("5 of 5 files", result.stderr)
+        self.assertEqual(len(self.server.requests), 3 + 4)
 
     def test_unencrypted_redirect_is_refused(self):
         self.assert_oui_rejected((302, {"Location": self.base_url + "/cid/cid.csv"}, b""))

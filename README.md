@@ -12,6 +12,8 @@ The following files are created in the current directory:
 
 Each file is checked before it replaces an existing copy. If a download fails, the existing copy is kept, the remaining files are still downloaded, and the exit code is 1.
 
+Temporary failures, such as a dropped connection or a busy server, are retried up to two times.
+
 Note: need to have libcurl installed for compilation
 
 Compile:
