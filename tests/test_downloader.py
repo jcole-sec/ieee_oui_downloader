@@ -5,6 +5,7 @@ Usage: python3 tests/test_downloader.py [path to ieee_oui_downloader]
 
 import http.server
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -30,7 +31,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         for name, value in {"Content-Length": str(len(body)), **headers}.items():
             self.send_header(name, value)
         self.end_headers()
-        self.wfile.write(body)
+        pause = self.server.pauses.pop(self.path, None)
+        if pause:
+            self.wfile.write(body[:10])
+            self.wfile.flush()
+            pause()
+            body = body[10:]
+        try:
+            self.wfile.write(body)
+        except OSError:
+            pass  # the downloader was interrupted
 
     def log_message(self, *args):
         pass
@@ -40,6 +50,7 @@ class DownloaderTest(unittest.TestCase):
     def setUp(self):
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.user_agents = []
+        self.server.pauses = {}  # called once, halfway through the next response for a path
         self.server.responses = {
             path: (200, {}, HEADER + name.encode() + b"\r\n") for path, name in PATHS.items()
         }
@@ -56,6 +67,20 @@ class DownloaderTest(unittest.TestCase):
             [BINARY, *(args or ("--base-url", self.base_url))],
             cwd=self.directory, capture_output=True, text=True, timeout=30,
         )
+
+    def start_paused_run(self):
+        """Start a run that waits halfway through oui.csv until the returned event is set."""
+        reached, resume = threading.Event(), threading.Event()
+        self.addCleanup(resume.set)
+        self.server.pauses["/oui/oui.csv"] = lambda: (reached.set(), resume.wait(30))
+        process = subprocess.Popen(
+            [BINARY, "--base-url", self.base_url],
+            cwd=self.directory, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.addCleanup(process.communicate)
+        self.addCleanup(process.kill)
+        self.assertTrue(reached.wait(30))
+        return process, resume
 
     def read(self, name):
         with open(os.path.join(self.directory, name), "rb") as file:
@@ -116,6 +141,31 @@ class DownloaderTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result)
         self.assertIn("could not replace", result.stderr)
         self.assertEqual(sorted(os.listdir(self.directory)), sorted(PATHS.values()))
+
+    def test_simultaneous_runs_do_not_share_files(self):
+        first, resume = self.start_paused_run()
+        second = self.run_tool()
+        self.assertEqual(second.returncode, 0, second)
+        self.assertEqual(self.read("oui.csv"), HEADER + b"oui.csv\r\n")
+        resume.set()
+        _, errors = first.communicate(timeout=30)
+        self.assertEqual(first.returncode, 0, errors)
+        self.assertEqual(self.read("oui.csv"), HEADER + b"oui.csv\r\n")
+        self.assertEqual(sorted(os.listdir(self.directory)), sorted(PATHS.values()))
+
+    @unittest.skipIf(os.name == "nt", "needs POSIX signals")
+    def test_interrupted_run_leaves_no_temporary_file(self):
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=number):
+                self.write("oui.csv", b"previous data")
+                process, resume = self.start_paused_run()
+                self.assertEqual(len(os.listdir(self.directory)), 2)
+                process.send_signal(number)
+                process.communicate(timeout=30)
+                resume.set()
+                self.assertEqual(process.returncode, -number)
+                self.assertEqual(os.listdir(self.directory), ["oui.csv"])
+                self.assertEqual(self.read("oui.csv"), b"previous data")
 
     def test_reports_the_version_it_sends(self):
         result = self.run_tool("--version")
