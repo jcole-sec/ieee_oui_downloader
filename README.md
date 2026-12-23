@@ -39,6 +39,14 @@ Nokia Shanghai Bell Co., Ltd.
 
 The address can use colons, hyphens, dots or no separators, and may be shortened to its first 6 or more digits. The smallest registered block that contains it is shown. The exit code is 0 if an owner was found, 1 if not, and 2 on an error.
 
+Several addresses can be looked up at once. With `-`, they are read from standard input, one per line:
+```
+./ieee_oui_downloader --lookup 28:6F:B9:12:34:56 08:00:30:00:00:01
+./ieee_oui_downloader --lookup - < addresses.txt
+```
+
+Each address is then shown above its owner. The exit code is 2 if there was any error, otherwise 1 if any address was not found.
+
 To keep the files in another folder, which must exist (this also works with `--lookup`):
 ```
 ./ieee_oui_downloader --dir /var/lib/oui
