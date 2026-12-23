@@ -34,14 +34,15 @@
 struct Registry {
     const char *path;
     const char *filename;
+    int digits; // length of the assigned prefixes in hex digits
 };
 
 static const struct Registry registries[] = {
-    {"/oui/oui.csv", "oui.csv"},
-    {"/cid/cid.csv", "cid.csv"},
-    {"/iab/iab.csv", "iab.csv"},
-    {"/oui28/mam.csv", "mam.csv"},
-    {"/oui36/oui36.csv", "oui36.csv"},
+    {"/oui/oui.csv", "oui.csv", 6},
+    {"/cid/cid.csv", "cid.csv", 6},
+    {"/iab/iab.csv", "iab.csv", 9},
+    {"/oui28/mam.csv", "mam.csv", 7},
+    {"/oui36/oui36.csv", "oui36.csv", 9},
 };
 
 // The temporary file being written, removed if the run is interrupted
@@ -256,6 +257,193 @@ static int download_file(CURL *curl, const char *url, const char *filename, int 
     }
 }
 
+#define MAC_DIGITS 12
+#define MIN_DIGITS 6
+#define COLUMNS 4
+
+// Read a MAC address, or at least its first 6 digits, as uppercase hex digits.
+// Accepts 286FB9123456, 28:6F:B9:12:34:56, 28-6F-B9-12-34-56 and 286F.B912.3456.
+// Returns the number of digits, or 0 if the address is not valid.
+static int parse_mac(const char *text, char digits[MAC_DIGITS + 1]) {
+    static const char hex[] = "0123456789ABCDEFabcdef";
+    char separator = '\0';
+    int count = 0;
+    int group = 0; // digits since the last separator
+    for(; *text; text++) {
+        const char *found = strchr(hex, *text);
+        if(found) {
+            if(count == MAC_DIGITS) {
+                return 0;
+            }
+            size_t value = (size_t)(found - hex);
+            digits[count++] = hex[value < 16 ? value : value - 6];
+            group++;
+            continue;
+        }
+        // Groups must be complete, so 1:2:3:4:5:6 is not mistaken for 123456
+        int expected = *text == '.' ? 4 : 2;
+        if(!strchr(":-.", *text) || group != expected || (separator && *text != separator) ||
+           (!separator && count != group)) {
+            return 0;
+        }
+        separator = *text;
+        group = 0;
+    }
+    digits[count] = '\0';
+    if(count < MIN_DIGITS || (separator && (group == 0 || group > (separator == '.' ? 4 : 2)))) {
+        return 0;
+    }
+    return count;
+}
+
+// Read one CSV record. Quoted fields may contain commas, line breaks and doubled
+// quotes. Control characters become spaces, so the data cannot affect the terminal,
+// and spaces around a field are removed.
+// Returns 0 at the end of the file.
+static int read_record(FILE *file, char fields[COLUMNS][512]) {
+    int column = 0;
+    size_t length = 0;
+    int quoted = 0;
+    int c = getc(file);
+    if(c == EOF) {
+        return 0;
+    }
+    for(int i = 0; i < COLUMNS; i++) {
+        fields[i][0] = '\0';
+    }
+    for(; c != EOF; c = getc(file)) {
+        if(c == '"') {
+            if(!quoted) {
+                quoted = 1;
+                continue;
+            }
+            c = getc(file);
+            if(c != '"') {
+                quoted = 0;
+                if(c == EOF) {
+                    break;
+                }
+                (void)ungetc(c, file);
+                continue;
+            }
+        } else if(!quoted && c == ',') {
+            column++;
+            length = 0;
+            continue;
+        } else if(!quoted && c == '\n') {
+            break;
+        }
+        if(c < 0x20 || c == 0x7f) {
+            c = ' ';
+        }
+        if(c == ' ' && length == 0) {
+            continue;
+        }
+        if(column < COLUMNS && length < sizeof(fields[0]) - 1) {
+            fields[column][length++] = (char)c;
+            fields[column][length] = '\0';
+        }
+    }
+    for(int i = 0; i < COLUMNS; i++) {
+        length = strlen(fields[i]);
+        while(length > 0 && fields[i][length - 1] == ' ') {
+            fields[i][--length] = '\0';
+        }
+    }
+    return 1;
+}
+
+static void print_owner(char fields[COLUMNS][512], int entered_digits) {
+    const char *assignment = fields[1];
+    (void)printf("%s\n  Block:   ", fields[2]);
+    for(int i = 0; assignment[i]; i++) {
+        (void)printf("%s%c", i > 0 && i % 2 == 0 ? ":" : "", assignment[i]);
+    }
+    (void)printf(" (%s, %d bits)\n", fields[0], (int)strlen(assignment) * 4);
+    if(fields[3][0]) {
+        (void)printf("  Address: %s\n", fields[3]);
+    }
+    if(entered_digits < 9 && strcmp(fields[2], "IEEE Registration Authority") == 0) {
+        (void)printf("  This block is divided into smaller ones. Enter the full address to find the owner.\n");
+    }
+}
+
+// Print every owner of a prefix of the given length. Returns how many there are, or
+// -1 if a file could not be read.
+static int print_owners(const char *digits, int entered_digits, int prefix_digits) {
+    int found = 0;
+    for(size_t i = 0; i < sizeof(registries) / sizeof(registries[0]); i++) {
+        char fields[COLUMNS][512];
+        if(registries[i].digits != prefix_digits || entered_digits < prefix_digits) {
+            continue;
+        }
+        FILE *file = fopen(registries[i].filename, "rb");
+        if(!file) {
+            perror(registries[i].filename);
+            return -1;
+        }
+        while(read_record(file, fields)) {
+            if(strlen(fields[1]) == (size_t)prefix_digits &&
+               strncmp(fields[1], digits, (size_t)prefix_digits) == 0) {
+                print_owner(fields, entered_digits);
+                found++;
+            }
+        }
+        int read_failed = ferror(file);
+        (void)fclose(file);
+        if(read_failed) {
+            (void)fprintf(stderr, "%s: could not read the file\n", registries[i].filename);
+            return -1;
+        }
+    }
+    return found;
+}
+
+// Show who a MAC address is registered to, using the downloaded files.
+// Returns 0 if it was found, 1 if not and 2 on an error, like grep.
+static int lookup(const char *text) {
+    static const int lengths[] = {9, 7, 6}; // small blocks lie inside larger ones
+    static const char hex[] = "0123456789ABCDEF";
+    char digits[MAC_DIGITS + 1];
+    int count = parse_mac(text, digits);
+    if(count == 0) {
+        (void)fprintf(stderr, "Not a MAC address, or shorter than %d digits: %s\n", MIN_DIGITS, text);
+        return 2;
+    }
+    // A missing file could hide the real owner, so all of them are required
+    for(size_t i = 0; i < sizeof(registries) / sizeof(registries[0]); i++) {
+        if(!is_registry_csv(registries[i].filename)) {
+            (void)fprintf(stderr, "%s: missing or damaged. Run the program without --lookup to download it.\n",
+                          registries[i].filename);
+            return 2;
+        }
+    }
+
+    // The last two bits of the first byte mark group and locally administered addresses
+    unsigned int flags = (unsigned int)(strchr(hex, digits[1]) - hex);
+    for(;;) {
+        for(size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
+            int found = print_owners(digits, count, lengths[i]);
+            if(found != 0) {
+                return found > 0 ? 0 : 2;
+            }
+        }
+        if((flags & 1U) == 0) {
+            break;
+        }
+        // Group addresses belong to the owner of the same address without the group bit
+        flags &= ~1U;
+        digits[1] = hex[flags];
+    }
+
+    if(flags & 2U) {
+        (void)printf("%s is not registered. It is a locally administered address, such as a randomized one.\n", text);
+    } else {
+        (void)printf("%s is not registered.\n", text);
+    }
+    return 1;
+}
+
 static CURL *create_session(void) {
     CURL *curl = curl_easy_init();
     if(!curl) {
@@ -293,14 +481,18 @@ int main(int argc, char *argv[]) {
         (void)printf("ieee_oui_downloader %s\n", VERSION);
         return 0;
     }
+    if(argc == 3 && strcmp(argv[1], "--lookup") == 0) {
+        return lookup(argv[2]);
+    }
     for(int i = 1; i < argc; i++) {
         if(strcmp(argv[i], "--force") == 0) {
             force = 1;
         } else if(strcmp(argv[i], "--base-url") == 0 && i + 1 < argc) {
             base_url = argv[++i];
         } else {
-            (void)fprintf(stderr, "Usage: %s [--force] [--base-url URL]\n       %s --version\n",
-                          argv[0], argv[0]);
+            (void)fprintf(stderr, "Usage: %s [--force] [--base-url URL]\n"
+                          "       %s --lookup MAC\n       %s --version\n",
+                          argv[0], argv[0], argv[0]);
             return 2;
         }
     }

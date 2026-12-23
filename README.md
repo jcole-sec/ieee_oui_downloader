@@ -29,6 +29,16 @@ Run:
 ./ieee_oui_downloader
 ```
 
+Look up who a MAC address is registered to, using the downloaded files (no network access):
+```
+$ ./ieee_oui_downloader --lookup 28:6F:B9:12:34:56
+Nokia Shanghai Bell Co., Ltd.
+  Block:   28:6F:B9 (MA-L, 24 bits)
+  Address: No.388 Ning Qiao Road,Jin Qiao Pudong Shanghai Shanghai   CN 201206
+```
+
+The address can use colons, hyphens, dots or no separators, and may be shortened to its first 6 or more digits. The smallest registered block that contains it is shown. The exit code is 0 if an owner was found, 1 if not, and 2 on an error.
+
 To download from a mirror with the same layout:
 ```
 ./ieee_oui_downloader --base-url https://mirror.example.com
