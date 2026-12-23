@@ -106,6 +106,17 @@ class DownloaderTest(unittest.TestCase):
     def test_unencrypted_redirect_is_refused(self):
         self.assert_oui_rejected((302, {"Location": self.base_url + "/cid/cid.csv"}, b""))
 
+    def test_base_url_may_end_with_a_slash(self):
+        result = self.run_tool("--base-url", self.base_url + "/")
+        self.assertEqual(result.returncode, 0, result)
+
+    def test_failed_replacement_keeps_existing_path(self):
+        os.mkdir(os.path.join(self.directory, "oui.csv"))
+        result = self.run_tool()
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn("could not replace", result.stderr)
+        self.assertEqual(sorted(os.listdir(self.directory)), sorted(PATHS.values()))
+
     def test_unknown_arguments_show_usage(self):
         result = self.run_tool("--help")
         self.assertEqual(result.returncode, 2)

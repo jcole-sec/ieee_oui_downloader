@@ -1,6 +1,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <curl/curl.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #define DEFAULT_BASE_URL "https://standards-oui.ieee.org"
 // IEEE rejects requests with a generic libcurl user agent (HTTP 418)
@@ -33,11 +36,14 @@ static int is_registry_csv(const char *filename) {
     return length == sizeof(start) - 1 && strcmp(start, CSV_HEADER) == 0;
 }
 
+// Replace a file in one step, so the old copy survives if this fails
 static int replace_file(const char *from, const char *to) {
 #ifdef _WIN32
-    (void)remove(to);  // rename() does not overwrite on Windows
-#endif
+    // rename() does not overwrite on Windows
+    return MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
+#else
     return rename(from, to);
+#endif
 }
 
 // Download to a temporary file and replace the output only once it is verified,
@@ -74,7 +80,7 @@ static int download_file(CURL *curl, const char *url, const char *filename) {
     } else if(!is_registry_csv(partial)) {
         (void)fprintf(stderr, "%s: the server did not return an IEEE registry file\n", filename);
     } else if(replace_file(partial, filename) != 0) {
-        perror(filename);
+        (void)fprintf(stderr, "%s: could not replace the existing file\n", filename);
     } else {
         return 0;
     }
@@ -119,6 +125,12 @@ int main(int argc, char *argv[]) {
         return 2;
     }
 
+    // The registry paths start with a slash
+    int base_length = (int)strlen(base_url);
+    while(base_length > 0 && base_url[base_length - 1] == '/') {
+        base_length--;
+    }
+
     if(curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
         (void)fprintf(stderr, "Could not initialize libcurl\n");
         return 1;
@@ -132,7 +144,7 @@ int main(int argc, char *argv[]) {
 
     for(int i = 0; i < count; i++) {
         char url[2048];
-        int length = snprintf(url, sizeof(url), "%s%s", base_url, registries[i].path);
+        int length = snprintf(url, sizeof(url), "%.*s%s", base_length, base_url, registries[i].path);
         if(length < 0 || (size_t)length >= sizeof(url)) {
             (void)fprintf(stderr, "The base URL is too long\n");
             failed = count;
