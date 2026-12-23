@@ -16,9 +16,14 @@ Temporary failures, such as a dropped connection or a busy server, are retried u
 
 Files that have not changed since the last run are not downloaded again. A file is skipped only if its modification time and size match the server exactly, so each file gets the modification time reported by the server instead of the time of the download. Use `--force` to download everything again.
 
-Note: need to have libcurl installed for compilation
+Each [release](https://github.com/jcole-sec/ieee_oui_downloader/releases) after 1.3.0 has a program for:
+- Linux (Intel and AMD, 64-bit, needs libcurl 4): `ieee_oui_downloader`
+- macOS 11 or later (Apple and Intel processors): `ieee_oui_downloader-macos`
+- Windows 10 or later (64-bit): `ieee_oui_downloader.exe`
 
-Compile:
+On Linux and macOS, make the program executable after the download with `chmod +x`. The programs are not signed, so macOS and Windows may warn about them. On macOS, `xattr -d com.apple.quarantine ieee_oui_downloader-macos` removes the block. Each program comes with a `.sha256` file to check the download.
+
+To compile it yourself instead (needs libcurl):
 ```
 apt install libcurl4-openssl-dev
 gcc -o ieee_oui_downloader ieee_oui_downloader.c -lcurl
