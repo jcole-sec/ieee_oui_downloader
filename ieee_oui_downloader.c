@@ -9,9 +9,11 @@
 #ifdef _WIN32
 #include <windows.h>
 #define process_id() ((unsigned long)GetCurrentProcessId())
+#define sleep_seconds(seconds) Sleep((DWORD)(seconds) * 1000)
 #else
 #include <unistd.h>
 #define process_id() ((unsigned long)getpid())
+#define sleep_seconds(seconds) (void)sleep((unsigned int)(seconds))
 #endif
 
 #define VERSION "1.1.0"
@@ -20,6 +22,11 @@
 #define USER_AGENT "ieee_oui_downloader/" VERSION " (+https://github.com/jcole-sec/ieee_oui_downloader)"
 // Every IEEE registry file starts with this header
 #define CSV_HEADER "Registry,Assignment,"
+// Tries per file, waiting 2 and then 4 seconds in between
+#define MAX_ATTEMPTS 3
+#define FIRST_RETRY_DELAY 2
+// Do not wait longer than this when the server asks for a delay
+#define MAX_RETRY_DELAY 60
 
 struct Registry {
     const char *path;
@@ -100,10 +107,49 @@ static int replace_file(const char *from, const char *to) {
 #endif
 }
 
+// Decide whether trying again could help: true for network trouble and overloaded
+// servers, false for lasting problems such as a missing file or a bad certificate
+static int is_temporary(CURL *curl, CURLcode res) {
+    long status = 0;
+    switch(res) {
+        case CURLE_COULDNT_RESOLVE_HOST:
+        case CURLE_COULDNT_CONNECT:
+        case CURLE_OPERATION_TIMEDOUT:
+        case CURLE_SSL_CONNECT_ERROR:
+        case CURLE_SEND_ERROR:
+        case CURLE_RECV_ERROR:
+        case CURLE_GOT_NOTHING:
+        case CURLE_PARTIAL_FILE:
+            return 1;
+        case CURLE_HTTP_RETURNED_ERROR:
+            curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+            return status == 408 || status == 429 || status == 500 || status == 502 ||
+                   status == 503 || status == 504;
+        default:
+            return 0;
+    }
+}
+
+// The delay the server asked for in seconds, or 0
+static long requested_delay(CURL *curl) {
+#if LIBCURL_VERSION_NUM >= 0x074200
+    curl_off_t delay = 0;
+    if(curl_easy_getinfo(curl, CURLINFO_RETRY_AFTER, &delay) == CURLE_OK && delay > 0) {
+        return delay > MAX_RETRY_DELAY ? MAX_RETRY_DELAY + 1 : (long)delay;
+    }
+#else
+    (void)curl;
+#endif
+    return 0;
+}
+
 // Download to a temporary file and replace the output only once it is verified,
 // so a failed download never damages an existing file. Returns 0 on success.
-static int download_file(CURL *curl, const char *url, const char *filename) {
+// On failure, retry_delay is the time to wait before trying again, or -1 if that
+// would not help.
+static int download_once(CURL *curl, const char *url, const char *filename, long *retry_delay) {
     char error[CURL_ERROR_SIZE] = "";
+    *retry_delay = -1;
 
     FILE *file = create_partial(filename);
     if(!file) {
@@ -122,6 +168,9 @@ static int download_file(CURL *curl, const char *url, const char *filename) {
 
     if(res != CURLE_OK) {
         (void)fprintf(stderr, "%s: %s\n", filename, error[0] ? error : curl_easy_strerror(res));
+        if(!write_failed && is_temporary(curl, res)) {
+            *retry_delay = requested_delay(curl);
+        }
     } else if(write_failed) {
         perror(partial);
     } else if(!is_registry_csv(partial)) {
@@ -136,6 +185,30 @@ static int download_file(CURL *curl, const char *url, const char *filename) {
     (void)remove(partial);
     partial_exists = 0;
     return 1;
+}
+
+// Download a file, retrying temporary failures. Once a file has used every attempt,
+// max_attempts drops to 1 so an outage does not hold up each remaining file.
+static int download_file(CURL *curl, const char *url, const char *filename, int *max_attempts) {
+    long delay = FIRST_RETRY_DELAY;
+    for(int attempt = 1;; attempt++, delay *= 2) {
+        long wait;
+        if(download_once(curl, url, filename, &wait) == 0) {
+            return 0;
+        }
+        if(wait < 0 || wait > MAX_RETRY_DELAY) {
+            return 1;
+        }
+        if(attempt >= *max_attempts) {
+            *max_attempts = 1;
+            return 1;
+        }
+        if(wait < delay) {
+            wait = delay;
+        }
+        (void)fprintf(stderr, "%s: trying again in %ld seconds\n", filename, wait);
+        sleep_seconds(wait);
+    }
 }
 
 static CURL *create_session(void) {
@@ -166,6 +239,7 @@ int main(int argc, char *argv[]) {
     const char *base_url = DEFAULT_BASE_URL;
     int count = sizeof(registries) / sizeof(registries[0]);
     int failed = 0;
+    int max_attempts = MAX_ATTEMPTS;
 
     if(argc == 2 && strcmp(argv[1], "--version") == 0) {
         (void)printf("ieee_oui_downloader %s\n", VERSION);
@@ -211,7 +285,7 @@ int main(int argc, char *argv[]) {
         }
         (void)printf("Downloading %s...\n", url);
         (void)fflush(stdout);
-        failed += download_file(curl, url, registries[i].filename);
+        failed += download_file(curl, url, registries[i].filename, &max_attempts);
     }
 
     curl_easy_cleanup(curl);
