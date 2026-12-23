@@ -359,10 +359,40 @@ class DownloaderTest(unittest.TestCase):
         self.assertTrue(self.server.user_agents[0].startswith(f"ieee_oui_downloader/{version} "))
 
     def test_unknown_arguments_show_usage(self):
+        for arguments in (["--unknown"], ["--dir"], ["--lookup"], ["--base-url"], ["--help", "--force"],
+                          ["--lookup", "286FB9", "--force"], ["--lookup", "286FB9", "--lookup", "286FB9"]):
+            with self.subTest(arguments=arguments):
+                result = self.run_tool(*arguments)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("Usage:", result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(os.listdir(self.directory), [])
+
+    def test_help_describes_every_option(self):
         result = self.run_tool("--help")
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("Usage:", result.stderr)
-        self.assertEqual(os.listdir(self.directory), [])
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        for option in ("--dir", "--force", "--base-url", "--lookup", "--help", "--version"):
+            self.assertRegex(result.stdout, rf"(?m)^  {option}\b.*  \S")
+
+    def test_files_can_be_kept_in_another_folder(self):
+        folder = os.path.join(self.directory, "registries")
+        os.mkdir(folder)
+        for path, (status, _, body) in self.server.responses.items():
+            self.server.responses[path] = (status, {"Last-Modified": MODIFIED}, body)
+        result = self.run_tool("--dir", "registries", "--base-url", self.base_url)
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(os.listdir(self.directory), ["registries"])
+        self.assertEqual(sorted(os.listdir(folder)), sorted(PATHS.values()))
+        self.assertIn("already up to date", self.run_tool("--dir", folder, "--base-url", self.base_url).stdout)
+
+        self.assertIn("not registered", self.run_tool("--dir", folder, "--lookup", "28:6F:B9:12:34:56").stdout)
+        self.assertEqual(self.run_tool("--lookup", "28:6F:B9:12:34:56").returncode, 2)
+
+    def test_missing_folder_is_an_error(self):
+        result = self.run_tool("--dir", "missing", "--base-url", self.base_url)
+        self.assertEqual(result.returncode, 2, result)
+        self.assertIn("missing: ", result.stderr)
+        self.assertEqual((os.listdir(self.directory), self.server.requests), ([], []))
 
 
 if __name__ == "__main__":
