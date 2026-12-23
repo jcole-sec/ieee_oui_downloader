@@ -1,109 +1,152 @@
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <curl/curl.h>
 
-struct MemoryStruct {
-    char *memory;
-    size_t size;
+#define DEFAULT_BASE_URL "https://standards-oui.ieee.org"
+// IEEE rejects requests with a generic libcurl user agent (HTTP 418)
+#define USER_AGENT "ieee_oui_downloader/1.1 (+https://github.com/jcole-sec/ieee_oui_downloader)"
+// Every IEEE registry file starts with this header
+#define CSV_HEADER "Registry,Assignment,"
+
+struct Registry {
+    const char *path;
+    const char *filename;
 };
 
-static size_t WriteMemoryCallback(void *contents, size_t size, size_t nmemb, void *userp) {
-    size_t realsize = size * nmemb;
-    struct MemoryStruct *mem = (struct MemoryStruct *)userp;
+static const struct Registry registries[] = {
+    {"/oui/oui.csv", "oui.csv"},
+    {"/cid/cid.csv", "cid.csv"},
+    {"/iab/iab.csv", "iab.csv"},
+    {"/oui28/mam.csv", "mam.csv"},
+    {"/oui36/oui36.csv", "oui36.csv"},
+};
 
-    char *ptr = realloc(mem->memory, mem->size + realsize + 1);
-    if(ptr == NULL) {
-        // out of memory!
-        printf("not enough memory (realloc returned NULL)\n");
+// Check that the file starts with the expected CSV header
+static int is_registry_csv(const char *filename) {
+    char start[sizeof(CSV_HEADER)] = {0};
+    FILE *file = fopen(filename, "rb");
+    if(!file) {
+        return 0;
+    }
+    size_t length = fread(start, 1, sizeof(start) - 1, file);
+    fclose(file);
+    return length == sizeof(start) - 1 && strcmp(start, CSV_HEADER) == 0;
+}
+
+static int replace_file(const char *from, const char *to) {
+#ifdef _WIN32
+    remove(to);  // rename() does not overwrite on Windows
+#endif
+    return rename(from, to);
+}
+
+// Download to a temporary file and replace the output only once it is verified,
+// so a failed download never damages an existing file. Returns 0 on success.
+static int download_file(CURL *curl, const char *url, const char *filename) {
+    char partial[256];
+    char error[CURL_ERROR_SIZE] = "";
+
+    snprintf(partial, sizeof(partial), "%s.part", filename);
+    FILE *file = fopen(partial, "wb");
+    if(!file) {
+        perror(partial);
+        return 1;
+    }
+
+    // The default write callback writes to the FILE given as CURLOPT_WRITEDATA
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, file);
+    curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, error);
+    CURLcode res = curl_easy_perform(curl);
+    curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, NULL);
+
+    // Buffered data may only fail to reach the disk here
+    int write_failed = fclose(file) != 0;
+
+    if(res != CURLE_OK) {
+        fprintf(stderr, "%s: %s\n", filename, error[0] ? error : curl_easy_strerror(res));
+    } else if(write_failed) {
+        perror(partial);
+    } else if(!is_registry_csv(partial)) {
+        fprintf(stderr, "%s: the server did not return an IEEE registry file\n", filename);
+    } else if(replace_file(partial, filename) != 0) {
+        perror(filename);
+    } else {
         return 0;
     }
 
-    mem->memory = ptr;
-    memcpy(&(mem->memory[mem->size]), contents, realsize);
-    mem->size += realsize;
-    mem->memory[mem->size] = 0;
-
-    return realsize;
+    remove(partial);
+    return 1;
 }
 
-int download_file(const char *url, const char *output_filename) {
-    CURL *curl_handle;
-    CURLcode res;
-    struct MemoryStruct chunk;
+static CURL *create_session(void) {
+    CURL *curl = curl_easy_init();
+    if(!curl) {
+        return NULL;
+    }
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, USER_AGENT);
+    curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+    // Never follow a redirect to an unencrypted or non-HTTP address
+#if LIBCURL_VERSION_NUM >= 0x075500
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
+#else
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, (long)CURLPROTO_HTTPS);
+#endif
+    // Give up when connecting takes too long or the transfer stalls
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 30L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 60L);
+    return curl;
+}
 
-    chunk.memory = malloc(1);  // will be grown as needed by the realloc above
-    chunk.size = 0;            // no data at this point
+int main(int argc, char *argv[]) {
+    const char *base_url = DEFAULT_BASE_URL;
+    int count = sizeof(registries) / sizeof(registries[0]);
+    int failed = 0;
 
-    curl_global_init(CURL_GLOBAL_ALL);
-
-    // init the curl session
-    curl_handle = curl_easy_init();
-
-    // load URL
-    curl_easy_setopt(curl_handle, CURLOPT_URL, url);
-
-    curl_easy_setopt(curl_handle, CURLOPT_WRITEFUNCTION, WriteMemoryCallback);
-
-    // 'chunk' struct to the callback function
-    curl_easy_setopt(curl_handle, CURLOPT_WRITEDATA, (void *)&chunk);
-
-    // Add user-agent string
-    curl_easy_setopt(curl_handle, CURLOPT_USERAGENT, "libcurl-agent/1.0");
-
-    // Instantiate request
-    res = curl_easy_perform(curl_handle);
-
-    // error handler
-    if(res != CURLE_OK) {
-        fprintf(stderr, "curl_easy_perform() failed: %s\n", curl_easy_strerror(res));
-        return 1;
-    } else {
-        // open file for writing
-        FILE *file = fopen(output_filename, "wb");
-        if(!file) {
-            fprintf(stderr, "Could not open %s for writing\n", output_filename);
-            return 1;
-        }
-        fwrite(chunk.memory, 1, chunk.size, file);
-        fclose(file);
+    if(argc == 3 && strcmp(argv[1], "--base-url") == 0) {
+        base_url = argv[2];
+    } else if(argc != 1) {
+        fprintf(stderr, "Usage: %s [--base-url URL]\n", argv[0]);
+        return 2;
     }
 
-    // cleanup
-    curl_easy_cleanup(curl_handle);
-    free(chunk.memory);
+    if(curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
+        fprintf(stderr, "Could not initialize libcurl\n");
+        return 1;
+    }
+    CURL *curl = create_session();
+    if(!curl) {
+        fprintf(stderr, "Could not create a libcurl session\n");
+        curl_global_cleanup();
+        return 1;
+    }
+
+    for(int i = 0; i < count; i++) {
+        char url[2048];
+        int length = snprintf(url, sizeof(url), "%s%s", base_url, registries[i].path);
+        if(length < 0 || (size_t)length >= sizeof(url)) {
+            fprintf(stderr, "The base URL is too long\n");
+            failed = count;
+            break;
+        }
+        printf("Downloading %s...\n", url);
+        fflush(stdout);
+        failed += download_file(curl, url, registries[i].filename);
+    }
+
+    curl_easy_cleanup(curl);
     curl_global_cleanup();
 
-    return 0;
-}
-
-int main(void) {
-    const char *urls[] = {
-        "http://standards-oui.ieee.org/oui/oui.csv",
-        "http://standards-oui.ieee.org/cid/cid.csv",
-        "http://standards-oui.ieee.org/iab/iab.csv",
-        "http://standards-oui.ieee.org/oui28/mam.csv",
-        "http://standards-oui.ieee.org/oui36/oui36.csv"
-    };
-    const char *filenames[] = {
-        "oui.csv",
-        "cid.csv",
-        "iab.csv",
-        "mam.csv",
-        "oui36.csv"
-    };
-
-    int num_files = sizeof(urls) / sizeof(urls[0]);
-
-    for(int i = 0; i < num_files; i++) {
-        printf("Downloading %s...\n", urls[i]);
-        if(download_file(urls[i], filenames[i]) != 0) {
-            fprintf(stderr, "Failed to download %s\n", urls[i]);
-            return 1;
-        }
+    if(failed > 0) {
+        fprintf(stderr, "%d of %d files could not be downloaded. Existing copies were kept.\n",
+                failed, count);
+        return 1;
     }
-
     printf("All files downloaded successfully.\n");
     return 0;
 }
-
