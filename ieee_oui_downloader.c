@@ -467,6 +467,15 @@ static void print_owner(const struct Owner *owner, int entered_digits) {
     }
 }
 
+// Print an empty line between the results of several addresses
+static void separate_results(void) {
+    static int first = 1;
+    if(!first) {
+        (void)printf("\n");
+    }
+    first = 0;
+}
+
 // Print every owner of the block with this prefix, below the heading if there is one.
 // Returns how many there are.
 static int print_owners(const char *prefix, int entered_digits, const char *heading) {
@@ -484,6 +493,7 @@ static int print_owners(const char *prefix, int entered_digits, const char *head
     int found = 0;
     for(; low < owner_count && strcmp(owners[low].prefix, prefix) == 0; low++) {
         if(found++ == 0 && heading) {
+            separate_results();
             (void)printf("%s\n", heading);
         }
         print_owner(&owners[low], entered_digits);
@@ -524,6 +534,9 @@ static int lookup(const char *text, const char *heading) {
         digits[1] = hex[flags];
     }
 
+    if(heading) {
+        separate_results();
+    }
     if(flags & 2U) {
         (void)printf("%s is not registered. It is a locally administered address, such as a randomized one.\n", text);
     } else {
@@ -534,11 +547,6 @@ static int lookup(const char *text, const char *heading) {
 
 // Look up one of several addresses. The result only ever gets worse.
 static void lookup_next(const char *text, int *result) {
-    static int first = 1;
-    if(!first) {
-        (void)printf("\n");
-    }
-    first = 0;
     int status = lookup(text, text);
     if(status > *result) {
         *result = status;
@@ -553,9 +561,16 @@ static void lookup_lines(int *result) {
     do {
         c = getchar();
         if(c != '\n' && c != EOF) {
-            // Skip leading spaces, and cut off a line that is too long to be an address
-            if((length > 0 || (c != ' ' && c != '\t' && c != '\r')) && length < sizeof(line) - 1) {
-                line[length++] = (char)(c < 0x20 || c == 0x7f ? ' ' : c);
+            if(c < 0x20 || c == 0x7f) {
+                c = ' ';
+            }
+            if(length < sizeof(line) - 1) {
+                if(length > 0 || c != ' ') { // skip leading spaces
+                    line[length++] = (char)c;
+                }
+            } else if(c != ' ') {
+                // Too long. The dots mark the cut and make sure that it is not a valid address.
+                (void)strcpy(line + sizeof(line) - 4, "...");
             }
             continue;
         }

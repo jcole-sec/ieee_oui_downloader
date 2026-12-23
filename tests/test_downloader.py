@@ -376,7 +376,9 @@ class DownloaderTest(unittest.TestCase):
 
         result = self.run_lookup("-", input="EA2701" + " " * 300 + "x\n" + "E" * 5000 + "\n\x1b[31m\n286FB9\n")
         self.assertEqual(result.returncode, 2, result)
-        self.assertEqual(result.stderr.count("Not a MAC address"), 2, result.stderr)
+        self.assertEqual(result.stderr.count("Not a MAC address"), 3, result.stderr)
+        self.assertEqual(result.stdout, expected.split("\n\n")[1])
+        self.assertEqual(self.run_lookup("-", input="EA2701" + " " * 5000).returncode, 0)
         self.assertNotIn("\x1b", result.stderr)
 
     def test_lookup_needs_every_file(self):
