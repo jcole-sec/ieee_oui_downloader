@@ -42,6 +42,7 @@ jobs:
         id: version
         env:
           BUMP: ${{ inputs.bump }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           current=$(sed -n 's/^#define VERSION "\(.*\)"$/\1/p' ieee_oui_downloader.c)
           [[ "$current" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || { echo "::error::Unexpected version '$current'"; exit 1; }
@@ -54,9 +55,17 @@ jobs:
             *) echo "::error::Unknown bump '$BUMP'"; exit 1 ;;
           esac
           sed -i "s/^#define VERSION \".*\"$/#define VERSION \"$version\"/" ieee_oui_downloader.c
-          if [ -n "$(git ls-remote --tags origin "refs/tags/v$version")" ]; then
-            echo "::error::v$version already exists. Choose patch, minor or major."
-            exit 1
+          tagged=$(git ls-remote --tags origin "refs/tags/v$version" | cut -f1)
+          if [ -n "$tagged" ]; then
+            # An earlier run may have pushed the tag and then failed to publish the release.
+            # Running again with "none" on that same commit finishes it.
+            if [ "$BUMP" = none ] && [ "$tagged" = "$(git rev-parse HEAD)" ] \
+                && [ "$(gh release view "v$version" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2> /dev/null)" != false ]; then
+              echo "The tag v$version exists without a published release. This run finishes that release." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error::v$version already exists. Choose patch, minor or major."
+              exit 1
+            fi
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Version: **$version** (bump: $BUMP)" >> "$GITHUB_STEP_SUMMARY"
@@ -122,12 +131,18 @@ jobs:
           mv dist/ieee_oui_downloader.c ieee_oui_downloader.c
           git add ieee_oui_downloader.c
           git diff --cached --quiet || git commit -m "Release v$VERSION"
-          git tag "v$VERSION"
+          git rev-parse --quiet --verify "refs/tags/v$VERSION" > /dev/null || git tag "v$VERSION"
           git push --atomic origin HEAD:refs/heads/main "refs/tags/v$VERSION"
 
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v$VERSION" dist/ieee_oui_downloader dist/ieee_oui_downloader.sha256 \
-            --verify-tag --title "v$VERSION" --generate-notes
+          files=(dist/ieee_oui_downloader dist/ieee_oui_downloader.sha256)
+          # gh creates a draft, uploads the files and then publishes, so a failed run can leave a draft
+          if [ "$(gh release view "v$VERSION" --json isDraft --jq .isDraft 2> /dev/null)" = true ]; then
+            gh release upload "v$VERSION" "${files[@]}" --clobber
+            gh release edit "v$VERSION" --verify-tag --draft=false
+          else
+            gh release create "v$VERSION" "${files[@]}" --verify-tag --title "v$VERSION" --generate-notes
+          fi

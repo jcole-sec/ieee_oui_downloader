@@ -50,6 +50,8 @@ gh workflow run release.yml -f bump=patch
 gh workflow run release.yml -f bump=patch -f dry_run=true
 ```
 
+If a run pushed the version tag but could not publish the release, run it again with `bump=none` to finish that release.
+
 Test (uses a local server, needs Python 3):
 ```
 python3 tests/test_downloader.py ./ieee_oui_downloader
