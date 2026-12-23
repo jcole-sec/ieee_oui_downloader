@@ -32,11 +32,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.server.requests.append(self.path)
         failures = self.server.failures.get(self.path)
         status, headers, body = failures.pop(0) if failures else self.server.responses[self.path]
-        # Like IEEE's server: only an exact match counts as unchanged
-        modified = headers.get("Last-Modified")
-        if status == 200 and modified and self.headers.get("If-Modified-Since") == modified:
-            status, headers, body = 304, {"Last-Modified": modified}, b""
-        self.server.statuses.append(status)
         self.send_response(status)
         for name, value in {"Content-Length": str(len(body)), **headers}.items():
             self.send_header(name, value)
@@ -52,6 +47,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except OSError:
             pass  # the downloader was interrupted
 
+    def do_HEAD(self):
+        self.server.checks.append(self.path)
+        status, headers, body = self.server.responses[self.path]
+        self.send_response(self.server.check_status or status)
+        for name, value in {"Content-Length": str(len(body)), **headers}.items():
+            self.send_header(name, value)
+        self.end_headers()
+
     def log_message(self, *args):
         pass
 
@@ -61,8 +64,9 @@ class DownloaderTest(unittest.TestCase):
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.user_agents = []
         self.server.requests = []
-        self.server.statuses = []
+        self.server.checks = []
         self.server.failures = {}  # responses to send for a path before the normal one
+        self.server.check_status = None  # overrides the status of header requests
         self.server.pauses = {}  # called once, halfway through the next response for a path
         self.server.responses = {
             path: (200, {}, HEADER + name.encode() + b"\r\n") for path, name in PATHS.items()
@@ -189,46 +193,62 @@ class DownloaderTest(unittest.TestCase):
             body = HEADER + name.encode() + b"\r\n"
             self.server.responses[path] = (200, {"Last-Modified": MODIFIED}, body)
 
+    def assert_second_run_downloads(self, *paths, args=()):
+        self.server.requests.clear()
+        result = self.run_tool(*args, "--base-url", self.base_url)
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(self.server.requests, list(paths))
+        self.assertEqual(sorted(os.listdir(self.directory)), sorted(PATHS.values()))
+        for path, name in PATHS.items():
+            self.assertEqual(self.read(name), self.server.responses[path][2])
+        return result
+
+    def set_time(self, name, seconds):
+        os.utime(os.path.join(self.directory, name), (seconds, seconds))
+
     def test_unchanged_files_are_skipped(self):
         self.serve_modification_times()
         self.assertIn("downloaded successfully", self.run_tool().stdout)
+        self.assertEqual(self.server.checks, [])
         for name in PATHS.values():
             self.assertEqual(os.stat(os.path.join(self.directory, name)).st_mtime, MODIFIED_TIME)
-        result = self.run_tool()
-        self.assertEqual(result.returncode, 0, result)
+        result = self.assert_second_run_downloads()
         self.assertIn("All files are already up to date.", result.stdout)
-        self.assertEqual(self.server.statuses, [200] * 5 + [304] * 5)
-        self.assertEqual(sorted(os.listdir(self.directory)), sorted(PATHS.values()))
-        for name in PATHS.values():
-            self.assertEqual(self.read(name), HEADER + name.encode() + b"\r\n")
 
     def test_changed_file_is_downloaded(self):
         self.serve_modification_times()
         self.run_tool()
         later = {"Last-Modified": "Thu, 24 Dec 2026 03:01:16 GMT"}
-        self.server.responses["/oui/oui.csv"] = (200, later, HEADER + b"new\r\n")
-        result = self.run_tool()
-        self.assertEqual(result.returncode, 0, result)
-        self.assertEqual(self.read("oui.csv"), HEADER + b"new\r\n")
-        self.assertEqual(self.server.statuses[5:], [200, 304, 304, 304, 304])
+        self.server.responses["/oui/oui.csv"] = (200, later, HEADER + b"new.csv\r\n")
+        result = self.assert_second_run_downloads("/oui/oui.csv")
+        self.assertIn("All files downloaded successfully.", result.stdout)
 
-    def test_edited_or_damaged_copy_is_downloaded(self):
+    def test_modified_copies_are_downloaded(self):
         self.serve_modification_times()
         self.run_tool()
-        self.write("oui.csv", HEADER + b"edited\r\n")
+        self.write("oui.csv", HEADER + b"OUI.csv\r\n")  # same size, newer time
+        self.set_time("oui.csv", MODIFIED_TIME + 86400)
         self.write("cid.csv", b"")
-        os.utime(os.path.join(self.directory, "cid.csv"), (MODIFIED_TIME, MODIFIED_TIME))
-        result = self.run_tool()
-        self.assertEqual(result.returncode, 0, result)
-        self.assertEqual(self.read("oui.csv"), HEADER + b"oui.csv\r\n")
-        self.assertEqual(self.read("cid.csv"), HEADER + b"cid.csv\r\n")
+        self.set_time("cid.csv", MODIFIED_TIME)
+        self.write("iab.csv", HEADER)  # same time, cut short
+        self.set_time("iab.csv", MODIFIED_TIME)
+        self.assert_second_run_downloads("/oui/oui.csv", "/cid/cid.csv", "/iab/iab.csv")
+
+    def test_downloads_when_the_server_reports_no_time(self):
+        self.run_tool()
+        self.assert_second_run_downloads(*PATHS)
+
+    def test_downloads_when_the_check_fails(self):
+        self.serve_modification_times()
+        self.run_tool()
+        self.server.check_status = 405
+        self.assert_second_run_downloads(*PATHS)
 
     def test_force_downloads_unchanged_files(self):
         self.serve_modification_times()
         self.run_tool()
-        result = self.run_tool("--force", "--base-url", self.base_url)
-        self.assertEqual(result.returncode, 0, result)
-        self.assertEqual(self.server.statuses, [200] * 10)
+        self.assert_second_run_downloads(*PATHS, args=("--force",))
+        self.assertEqual(self.server.checks, [])
 
     def test_unexpected_not_modified_is_an_error(self):
         self.assert_oui_rejected((304, {}, b""))

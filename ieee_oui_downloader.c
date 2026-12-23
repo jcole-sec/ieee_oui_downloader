@@ -6,7 +6,6 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <time.h>
 #include <curl/curl.h>
 #ifdef _WIN32
 #include <sys/utime.h>
@@ -101,27 +100,29 @@ static int is_registry_csv(const char *filename) {
     return length == sizeof(start) - 1 && strcmp(start, CSV_HEADER) == 0;
 }
 
-// Ask the server to send the file only if it differs from the local copy, which
-// carries the server's modification time. Returns the header, or NULL to download
-// regardless. CURLOPT_TIMECONDITION is not used, because it would also accept any
-// local copy that is newer, such as one that was edited or copied.
-static struct curl_slist *unchanged_condition(const char *filename) {
-    static const char *const days[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
-    static const char *const months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
-                                         "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-    char header[128];
+// Check whether the local copy has exactly the modification time and size that the
+// server reports. The comparison is made here rather than with If-Modified-Since,
+// because servers may also accept a newer local copy, such as an edited one.
+static int is_unchanged(CURL *curl, const char *url, const char *filename) {
     struct stat info;
+    long status = 0;
+    long modified = -1;
+    curl_off_t size = -1;
     if(!is_registry_csv(filename) || stat(filename, &info) != 0) {
-        return NULL;
+        return 0;
     }
-    const struct tm *utc = gmtime(&info.st_mtime);
-    if(!utc) {
-        return NULL;
+    // Request only the headers
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_NOBODY, 1L);
+    CURLcode res = curl_easy_perform(curl);
+    curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
+    if(res != CURLE_OK) {
+        return 0;
     }
-    (void)snprintf(header, sizeof(header), "If-Modified-Since: %s, %02d %s %04d %02d:%02d:%02d GMT",
-                   days[utc->tm_wday], utc->tm_mday, months[utc->tm_mon], utc->tm_year + 1900,
-                   utc->tm_hour, utc->tm_min, utc->tm_sec);
-    return curl_slist_append(NULL, header);
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    curl_easy_getinfo(curl, CURLINFO_FILETIME, &modified);
+    curl_easy_getinfo(curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &size);
+    return status == 200 && modified >= 0 && info.st_mtime == modified && info.st_size == size;
 }
 
 // Give the file the server's modification time, so the next run can tell whether it
@@ -186,24 +187,17 @@ static long requested_delay(CURL *curl) {
 }
 
 // Download to a temporary file and replace the output only once it is verified,
-// so a failed download never damages an existing file. Returns 0 on success, and
-// sets unchanged if the server confirmed that the local copy is current.
+// so a failed download never damages an existing file. Returns 0 on success.
 // On failure, retry_delay is the time to wait before trying again, or -1 if that
 // would not help.
-static int download_once(CURL *curl, const char *url, const char *filename, int force,
-                         int *unchanged, long *retry_delay) {
+static int download_once(CURL *curl, const char *url, const char *filename, long *retry_delay) {
     char error[CURL_ERROR_SIZE] = "";
-    long status = 0;
     *retry_delay = -1;
-    *unchanged = 0;
 
     FILE *file = create_partial(filename);
     if(!file) {
         return 1;
     }
-
-    struct curl_slist *condition = force ? NULL : unchanged_condition(filename);
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, condition);
 
     // The default write callback writes to the FILE given as CURLOPT_WRITEDATA
     curl_easy_setopt(curl, CURLOPT_URL, url);
@@ -211,10 +205,6 @@ static int download_once(CURL *curl, const char *url, const char *filename, int 
     curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, error);
     CURLcode res = curl_easy_perform(curl);
     curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, NULL);
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, NULL);
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-    *unchanged = condition && res == CURLE_OK && status == 304;
-    curl_slist_free_all(condition);
 
     // Buffered data may only fail to reach the disk here
     int write_failed = fclose(file) != 0;
@@ -224,10 +214,6 @@ static int download_once(CURL *curl, const char *url, const char *filename, int 
         if(!write_failed && is_temporary(curl, res)) {
             *retry_delay = requested_delay(curl);
         }
-    } else if(*unchanged) {
-        (void)remove(partial);
-        partial_exists = 0;
-        return 0;
     } else if(write_failed) {
         perror(partial);
     } else if(!is_registry_csv(partial)) {
@@ -248,12 +234,11 @@ static int download_once(CURL *curl, const char *url, const char *filename, int 
 
 // Download a file, retrying temporary failures. Once a file has used every attempt,
 // max_attempts drops to 1 so an outage does not hold up each remaining file.
-static int download_file(CURL *curl, const char *url, const char *filename, int force,
-                         int *unchanged, int *max_attempts) {
+static int download_file(CURL *curl, const char *url, const char *filename, int *max_attempts) {
     long delay = FIRST_RETRY_DELAY;
     for(int attempt = 1;; attempt++, delay *= 2) {
         long wait;
-        if(download_once(curl, url, filename, force, unchanged, &wait) == 0) {
+        if(download_once(curl, url, filename, &wait) == 0) {
             return 0;
         }
         if(wait < 0 || wait > MAX_RETRY_DELAY) {
@@ -351,14 +336,14 @@ int main(int argc, char *argv[]) {
             failed = count;
             break;
         }
-        (void)printf("Downloading %s...\n", url);
-        (void)fflush(stdout);
-        int unchanged = 0;
-        failed += download_file(curl, url, registries[i].filename, force, &unchanged, &max_attempts);
-        if(unchanged) {
+        if(!force && is_unchanged(curl, url, registries[i].filename)) {
             (void)printf("%s is already up to date.\n", registries[i].filename);
             current++;
+            continue;
         }
+        (void)printf("Downloading %s...\n", url);
+        (void)fflush(stdout);
+        failed += download_file(curl, url, registries[i].filename, &max_attempts);
     }
 
     curl_easy_cleanup(curl);
