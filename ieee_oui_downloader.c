@@ -29,13 +29,13 @@ static int is_registry_csv(const char *filename) {
         return 0;
     }
     size_t length = fread(start, 1, sizeof(start) - 1, file);
-    fclose(file);
+    (void)fclose(file);
     return length == sizeof(start) - 1 && strcmp(start, CSV_HEADER) == 0;
 }
 
 static int replace_file(const char *from, const char *to) {
 #ifdef _WIN32
-    remove(to);  // rename() does not overwrite on Windows
+    (void)remove(to);  // rename() does not overwrite on Windows
 #endif
     return rename(from, to);
 }
@@ -46,7 +46,11 @@ static int download_file(CURL *curl, const char *url, const char *filename) {
     char partial[256];
     char error[CURL_ERROR_SIZE] = "";
 
-    snprintf(partial, sizeof(partial), "%s.part", filename);
+    int length = snprintf(partial, sizeof(partial), "%s.part", filename);
+    if(length < 0 || (size_t)length >= sizeof(partial)) {
+        (void)fprintf(stderr, "%s: the file name is too long\n", filename);
+        return 1;
+    }
     FILE *file = fopen(partial, "wb");
     if(!file) {
         perror(partial);
@@ -64,18 +68,18 @@ static int download_file(CURL *curl, const char *url, const char *filename) {
     int write_failed = fclose(file) != 0;
 
     if(res != CURLE_OK) {
-        fprintf(stderr, "%s: %s\n", filename, error[0] ? error : curl_easy_strerror(res));
+        (void)fprintf(stderr, "%s: %s\n", filename, error[0] ? error : curl_easy_strerror(res));
     } else if(write_failed) {
         perror(partial);
     } else if(!is_registry_csv(partial)) {
-        fprintf(stderr, "%s: the server did not return an IEEE registry file\n", filename);
+        (void)fprintf(stderr, "%s: the server did not return an IEEE registry file\n", filename);
     } else if(replace_file(partial, filename) != 0) {
         perror(filename);
     } else {
         return 0;
     }
 
-    remove(partial);
+    (void)remove(partial);
     return 1;
 }
 
@@ -111,17 +115,17 @@ int main(int argc, char *argv[]) {
     if(argc == 3 && strcmp(argv[1], "--base-url") == 0) {
         base_url = argv[2];
     } else if(argc != 1) {
-        fprintf(stderr, "Usage: %s [--base-url URL]\n", argv[0]);
+        (void)fprintf(stderr, "Usage: %s [--base-url URL]\n", argv[0]);
         return 2;
     }
 
     if(curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
-        fprintf(stderr, "Could not initialize libcurl\n");
+        (void)fprintf(stderr, "Could not initialize libcurl\n");
         return 1;
     }
     CURL *curl = create_session();
     if(!curl) {
-        fprintf(stderr, "Could not create a libcurl session\n");
+        (void)fprintf(stderr, "Could not create a libcurl session\n");
         curl_global_cleanup();
         return 1;
     }
@@ -130,12 +134,12 @@ int main(int argc, char *argv[]) {
         char url[2048];
         int length = snprintf(url, sizeof(url), "%s%s", base_url, registries[i].path);
         if(length < 0 || (size_t)length >= sizeof(url)) {
-            fprintf(stderr, "The base URL is too long\n");
+            (void)fprintf(stderr, "The base URL is too long\n");
             failed = count;
             break;
         }
-        printf("Downloading %s...\n", url);
-        fflush(stdout);
+        (void)printf("Downloading %s...\n", url);
+        (void)fflush(stdout);
         failed += download_file(curl, url, registries[i].filename);
     }
 
@@ -143,10 +147,10 @@ int main(int argc, char *argv[]) {
     curl_global_cleanup();
 
     if(failed > 0) {
-        fprintf(stderr, "%d of %d files could not be downloaded. Existing copies were kept.\n",
+        (void)fprintf(stderr, "%d of %d files could not be downloaded. Existing copies were kept.\n",
                 failed, count);
         return 1;
     }
-    printf("All files downloaded successfully.\n");
+    (void)printf("All files downloaded successfully.\n");
     return 0;
 }
