@@ -8,13 +8,16 @@
 #include <sys/stat.h>
 #include <curl/curl.h>
 #ifdef _WIN32
+#include <direct.h>
 #include <sys/utime.h>
 #include <windows.h>
+#define change_folder(path) _chdir(path)
 #define process_id() ((unsigned long)GetCurrentProcessId())
 #define sleep_seconds(seconds) Sleep((DWORD)(seconds) * 1000)
 #else
 #include <unistd.h>
 #include <utime.h>
+#define change_folder(path) chdir(path)
 #define process_id() ((unsigned long)getpid())
 #define sleep_seconds(seconds) (void)sleep((unsigned int)(seconds))
 #endif
@@ -469,7 +472,31 @@ static CURL *create_session(void) {
     return curl;
 }
 
+static void print_usage(FILE *output, const char *program) {
+    (void)fprintf(output,
+                  "Usage: %s [--dir FOLDER] [--force] [--base-url URL]\n"
+                  "       %s [--dir FOLDER] --lookup MAC\n"
+                  "       %s --help | --version\n",
+                  program, program, program);
+}
+
+static void print_help(const char *program) {
+    print_usage(stdout, program);
+    (void)printf("\n"
+                 "Downloads the IEEE registries of MAC address blocks, or shows who a MAC address\n"
+                 "is registered to.\n"
+                 "\n"
+                 "  --dir FOLDER    keep the files in this folder instead of the current one\n"
+                 "  --force         download files again that have not changed\n"
+                 "  --base-url URL  download from a mirror (default: " DEFAULT_BASE_URL ")\n"
+                 "  --lookup MAC    show the owner of an address, using the downloaded files\n"
+                 "  --help          show this help\n"
+                 "  --version       show the version\n");
+}
+
 int main(int argc, char *argv[]) {
+    const char *folder = NULL;
+    const char *address = NULL;
     const char *base_url = DEFAULT_BASE_URL;
     int count = sizeof(registries) / sizeof(registries[0]);
     int failed = 0;
@@ -481,20 +508,37 @@ int main(int argc, char *argv[]) {
         (void)printf("ieee_oui_downloader %s\n", VERSION);
         return 0;
     }
-    if(argc == 3 && strcmp(argv[1], "--lookup") == 0) {
-        return lookup(argv[2]);
+    if(argc == 2 && strcmp(argv[1], "--help") == 0) {
+        print_help(argv[0]);
+        return 0;
     }
+    int downloads_only = 0; // options that make no sense together with --lookup
     for(int i = 1; i < argc; i++) {
         if(strcmp(argv[i], "--force") == 0) {
             force = 1;
+            downloads_only = 1;
         } else if(strcmp(argv[i], "--base-url") == 0 && i + 1 < argc) {
             base_url = argv[++i];
+            downloads_only = 1;
+        } else if(strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
+            folder = argv[++i];
+        } else if(strcmp(argv[i], "--lookup") == 0 && i + 1 < argc && !address) {
+            address = argv[++i];
         } else {
-            (void)fprintf(stderr, "Usage: %s [--force] [--base-url URL]\n"
-                          "       %s --lookup MAC\n       %s --version\n",
-                          argv[0], argv[0], argv[0]);
+            print_usage(stderr, argv[0]);
             return 2;
         }
+    }
+    if(address && downloads_only) {
+        print_usage(stderr, argv[0]);
+        return 2;
+    }
+    if(folder && change_folder(folder) != 0) {
+        perror(folder);
+        return 2;
+    }
+    if(address) {
+        return lookup(address);
     }
 
     // The registry paths start with a slash

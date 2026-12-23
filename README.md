@@ -3,7 +3,7 @@
 Download IEEE OUI lookup references
 - reference: https://standards-oui.ieee.org/
 
-The following files are created in the current directory:
+The following files are created in the current directory, or in the folder given with `--dir`:
 - oui.csv
 - cid.csv
 - iab.csv
@@ -39,10 +39,17 @@ Nokia Shanghai Bell Co., Ltd.
 
 The address can use colons, hyphens, dots or no separators, and may be shortened to its first 6 or more digits. The smallest registered block that contains it is shown. The exit code is 0 if an owner was found, 1 if not, and 2 on an error.
 
+To keep the files in another folder, which must exist (this also works with `--lookup`):
+```
+./ieee_oui_downloader --dir /var/lib/oui
+```
+
 To download from a mirror with the same layout:
 ```
 ./ieee_oui_downloader --base-url https://mirror.example.com
 ```
+
+`--help` lists all options.
 
 Publish a release (tests, builds and publishes from `main`; `bump` is none, patch, minor or major):
 ```
