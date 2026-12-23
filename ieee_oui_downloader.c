@@ -454,18 +454,130 @@ static int load_owners(void) {
     return 0;
 }
 
+// How --lookup prints its results
+enum Format { TEXT, CSV, JSON };
+static enum Format format = TEXT;
+static size_t printed_rows = 0; // in the CSV and JSON formats
+
+// The length of the UTF-8 character at the start of the text, or 0 if it is not valid
+static size_t character_length(const char *text) {
+    const unsigned char *bytes = (const unsigned char *)text;
+    size_t length;
+    if(bytes[0] < 0x80) {
+        return 1;
+    }
+    if(bytes[0] >= 0xc2 && bytes[0] <= 0xdf) {
+        length = 2;
+    } else if(bytes[0] >= 0xe0 && bytes[0] <= 0xef) {
+        length = 3;
+    } else if(bytes[0] >= 0xf0 && bytes[0] <= 0xf4) {
+        length = 4;
+    } else {
+        return 0;
+    }
+    for(size_t i = 1; i < length; i++) {
+        if((bytes[i] & 0xc0) != 0x80) {
+            return 0; // also at the end of the text
+        }
+    }
+    // Longer forms than needed, surrogates and values above the last character
+    if((bytes[0] == 0xe0 && bytes[1] < 0xa0) || (bytes[0] == 0xed && bytes[1] > 0x9f) ||
+       (bytes[0] == 0xf0 && bytes[1] < 0x90) || (bytes[0] == 0xf4 && bytes[1] > 0x8f)) {
+        return 0;
+    }
+    return length;
+}
+
+// Print a value in quotes. Control characters become spaces, and bytes that are not
+// UTF-8 the replacement character, so every program can read the result.
+static void print_quoted(const char *text) {
+    (void)putchar('"');
+    while(*text) {
+        size_t length = character_length(text);
+        if(length == 0) {
+            (void)fputs("\xef\xbf\xbd", stdout);
+            text++;
+            continue;
+        }
+        if(*text == '"') {
+            (void)putchar(format == CSV ? '"' : '\\');
+        } else if(*text == '\\' && format == JSON) {
+            (void)putchar('\\');
+        }
+        if((unsigned char)*text < 0x20 || *text == 0x7f) {
+            (void)putchar(' ');
+        } else {
+            (void)fwrite(text, 1, length, stdout);
+        }
+        text += length;
+    }
+    (void)putchar('"');
+}
+
+// Write the digits of a block as 28:6F:B9
+static void format_block(const char *prefix, char block[MAC_DIGITS * 2]) {
+    size_t length = 0;
+    for(size_t i = 0; prefix[i]; i++) {
+        if(i > 0 && i % 2 == 0) {
+            block[length++] = ':';
+        }
+        block[length++] = prefix[i];
+    }
+    block[length] = '\0';
+}
+
+// Whether the entered digits are too few to tell the owner, because the block is
+// divided into smaller ones
+static int is_divided(const struct Owner *owner, int entered_digits) {
+    return entered_digits < 9 && strcmp(owner_text + owner->name, "IEEE Registration Authority") == 0;
+}
+
+// Print a result in the CSV or JSON format. There is no owner if none was found.
+static void print_row(const char *entered, const char *status, const struct Owner *owner) {
+    static const char *const names[] = {"entered", "status", "block", "bits", "registry", "owner", "address"};
+    char block[MAC_DIGITS * 2] = "";
+    char bits[16] = "";
+    const char *values[] = {entered, status, block, bits, "", "", ""};
+    if(owner) {
+        format_block(owner->prefix, block);
+        (void)snprintf(bits, sizeof(bits), "%d", (int)strlen(owner->prefix) * 4);
+        values[4] = owner_text + owner->registry;
+        values[5] = owner_text + owner->name;
+        values[6] = owner_text + owner->address;
+    }
+    if(format == JSON) {
+        (void)printf("%s\n  {", printed_rows > 0 ? "," : "");
+    }
+    for(size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if(i > 0) {
+            (void)printf(format == CSV ? "," : ", ");
+        }
+        if(format == JSON) {
+            (void)printf("\"%s\": ", names[i]);
+        }
+        if(values[i] == bits && bits[0]) {
+            (void)printf("%s", bits);
+        } else if(values[i][0] || i == 0) {
+            print_quoted(values[i]);
+        } else if(format == JSON) {
+            (void)printf("null");
+        }
+    }
+    (void)printf(format == CSV ? "\n" : "}");
+    printed_rows++;
+}
+
 static void print_owner(const struct Owner *owner, int entered_digits) {
     const char *name = owner_text + owner->name;
     const char *address = owner_text + owner->address;
-    (void)printf("%s\n  Block:   ", name);
-    for(int i = 0; owner->prefix[i]; i++) {
-        (void)printf("%s%c", i > 0 && i % 2 == 0 ? ":" : "", owner->prefix[i]);
-    }
-    (void)printf(" (%s, %d bits)\n", owner_text + owner->registry, (int)strlen(owner->prefix) * 4);
+    char block[MAC_DIGITS * 2];
+    format_block(owner->prefix, block);
+    (void)printf("%s\n  Block:   %s (%s, %d bits)\n", name, block, owner_text + owner->registry,
+                 (int)strlen(owner->prefix) * 4);
     if(address[0]) {
         (void)printf("  Address: %s\n", address);
     }
-    if(entered_digits < 9 && strcmp(name, "IEEE Registration Authority") == 0) {
+    if(is_divided(owner, entered_digits)) {
         (void)printf("  This block is divided into smaller ones. Enter the full address to find the owner.\n");
     }
 }
@@ -481,7 +593,7 @@ static void separate_results(void) {
 
 // Print every owner of the block with this prefix, below the heading if there is one.
 // Returns how many there are.
-static int print_owners(const char *prefix, int entered_digits, const char *heading) {
+static int print_owners(const char *prefix, int entered_digits, const char *entered, const char *heading) {
     // Find the first owner that does not sort before the prefix
     size_t low = 0;
     size_t high = owner_count;
@@ -495,7 +607,12 @@ static int print_owners(const char *prefix, int entered_digits, const char *head
     }
     int found = 0;
     for(; low < owner_count && strcmp(owners[low].prefix, prefix) == 0; low++) {
-        if(found++ == 0 && heading) {
+        found++;
+        if(format != TEXT) {
+            print_row(entered, is_divided(&owners[low], entered_digits) ? "divided" : "found", &owners[low]);
+            continue;
+        }
+        if(found == 1 && heading) {
             separate_results();
             (void)printf("%s\n", heading);
         }
@@ -513,6 +630,9 @@ static int lookup(const char *text, const char *heading) {
     int count = parse_mac(text, digits);
     if(count == 0) {
         (void)fprintf(stderr, "Not a MAC address, or shorter than %d digits: %s\n", MIN_DIGITS, text);
+        if(format != TEXT) {
+            print_row(text, "invalid", NULL);
+        }
         return 2;
     }
 
@@ -525,7 +645,7 @@ static int lookup(const char *text, const char *heading) {
                 continue;
             }
             (void)snprintf(prefix, sizeof(prefix), "%.*s", lengths[i], digits);
-            if(print_owners(prefix, count, heading) > 0) {
+            if(print_owners(prefix, count, text, heading) > 0) {
                 return 0;
             }
         }
@@ -537,6 +657,10 @@ static int lookup(const char *text, const char *heading) {
         digits[1] = hex[flags];
     }
 
+    if(format != TEXT) {
+        print_row(text, flags & 2U ? "locally administered" : "not registered", NULL);
+        return 1;
+    }
     if(heading) {
         separate_results();
     }
@@ -596,8 +720,16 @@ static void lookup_lines(int *result) {
 static int lookup_all(char *addresses[], int count) {
     int result = 0;
     if(load_owners() != 0) {
-        result = 2;
-    } else if(count == 1 && strcmp(addresses[0], "-") != 0) {
+        free(owners);
+        free(owner_text);
+        return 2;
+    }
+    if(format == CSV) {
+        (void)printf("entered,status,block,bits,registry,owner,address\n");
+    } else if(format == JSON) {
+        (void)printf("[");
+    }
+    if(count == 1 && strcmp(addresses[0], "-") != 0) {
         result = lookup(addresses[0], NULL);
     } else {
         for(int i = 0; i < count; i++) {
@@ -608,8 +740,16 @@ static int lookup_all(char *addresses[], int count) {
             }
         }
     }
+    if(format == JSON) {
+        (void)printf("%s]\n", printed_rows > 0 ? "\n" : "");
+    }
     free(owners);
     free(owner_text);
+    // An incomplete file must not look like a result
+    if(fflush(stdout) != 0 || ferror(stdout)) {
+        perror("Standard output");
+        return 2;
+    }
     return result;
 }
 
@@ -641,7 +781,7 @@ static CURL *create_session(void) {
 static void print_usage(FILE *output, const char *program) {
     (void)fprintf(output,
                   "Usage: %s [--dir FOLDER] [--force] [--base-url URL]\n"
-                  "       %s [--dir FOLDER] --lookup MAC...\n"
+                  "       %s [--dir FOLDER] [--format FORMAT] --lookup MAC...\n"
                   "       %s --help | --version\n",
                   program, program, program);
 }
@@ -657,6 +797,7 @@ static void print_help(const char *program) {
                  "  --base-url URL   download from a mirror (default: " DEFAULT_BASE_URL ")\n"
                  "  --lookup MAC...  show the owners of addresses, using the downloaded files\n"
                  "                   (- reads addresses from standard input, one per line)\n"
+                 "  --format FORMAT  print the owners as text (default), csv or json\n"
                  "  --help           show this help\n"
                  "  --version        show the version\n");
 }
@@ -680,6 +821,7 @@ int main(int argc, char *argv[]) {
         print_help(argv[0]);
         return 0;
     }
+    const char *format_name = NULL;
     int downloads_only = 0; // options that make no sense together with --lookup
     for(int i = 1; i < argc; i++) {
         if(strcmp(argv[i], "--force") == 0) {
@@ -690,6 +832,8 @@ int main(int argc, char *argv[]) {
             downloads_only = 1;
         } else if(strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
             folder = argv[++i];
+        } else if(strcmp(argv[i], "--format") == 0 && i + 1 < argc) {
+            format_name = argv[++i];
         } else if(strcmp(argv[i], "--lookup") == 0 && !addresses) {
             // All arguments up to the next option are addresses
             addresses = &argv[i + 1];
@@ -702,7 +846,17 @@ int main(int argc, char *argv[]) {
             return 2;
         }
     }
-    if(addresses && (address_count == 0 || downloads_only)) {
+    int known_format = 1;
+    if(format_name) {
+        if(strcmp(format_name, "csv") == 0) {
+            format = CSV;
+        } else if(strcmp(format_name, "json") == 0) {
+            format = JSON;
+        } else {
+            known_format = strcmp(format_name, "text") == 0;
+        }
+    }
+    if((addresses && (address_count == 0 || downloads_only)) || (format_name && !addresses) || !known_format) {
         print_usage(stderr, argv[0]);
         return 2;
     }
