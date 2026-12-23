@@ -278,6 +278,78 @@ class DownloaderTest(unittest.TestCase):
                 self.assertEqual(os.listdir(self.directory), ["oui.csv"])
                 self.assertEqual(self.read("oui.csv"), b"previous data")
 
+    def lookup(self, address, code=0):
+        """Look up an address in a small copy of the registries."""
+        files = {
+            "oui.csv": b'MA-L,286FB9,"Nokia Shanghai Bell Co., Ltd.","No.388 Ning Qiao Road,Shanghai "\r\n'
+                       b"MA-L,C85CE2,IEEE Registration Authority,445 Hoes Lane\r\n"
+                       b"MA-L,8C1F64,IEEE Registration Authority,445 Hoes Lane\r\n"
+                       b"MA-L,080030,NETWORK RESEARCH CORPORATION,\r\nMA-L,080030,CERN,\r\n"
+                       b"MA-L,111111,Private,\r\n"
+                       b'MA-L,00005E,"\t The ""ICANN""\nTeam\x1b[31m",\r\n',
+            "cid.csv": b"CID,EA2701,ACCE Technology Corp.,Hsinchu\r\n",
+            "iab.csv": b"IAB,40D8550D7,Avant Technologies,Caguas\r\n",
+            "mam.csv": b"MA-M,C85CE27,SYNERGY SYSTEMS,Faridabad\r\n",
+            "oui36.csv": b"MA-S,8C1F64AFA,DATA ELECTRONIC DEVICES,Salem",  # no final line break
+        }
+        for name, rows in files.items():
+            self.write(name, HEADER + rows)
+        result = self.run_tool("--lookup", address)
+        self.assertEqual(result.returncode, code, result)
+        self.assertEqual(self.server.checks + self.server.requests, [])
+        return result.stderr if code == 2 else result.stdout
+
+    def test_lookup_accepts_every_notation(self):
+        for address in ("28:6F:B9:12:34:56", "28-6f-b9-12-34-56", "286f.b912.3456", "286FB9123456",
+                        "28:6F:B9", "286fb9"):
+            with self.subTest(address=address):
+                self.assertEqual(self.lookup(address), (
+                    "Nokia Shanghai Bell Co., Ltd.\n"
+                    "  Block:   28:6F:B9 (MA-L, 24 bits)\n"
+                    "  Address: No.388 Ning Qiao Road,Shanghai\n"))
+
+    def test_lookup_rejects_invalid_addresses(self):
+        for address in ("", "28:6F", "286FB91234567", "28:6F:B9:12:34:5G", "2:8:6:F:B:9", "28:6F-B9:12:34:56",
+                        "286F:B912:3456", "28:6F:B9:", ":28:6F:B9", "28::6F:B9", "28:6F:B91234",
+                        "286FB9:12:34:56", "286FB912:34", "28.6F.B9"):
+            with self.subTest(address=address):
+                self.assertIn("Not a MAC address", self.lookup(address, code=2))
+
+    def test_lookup_prefers_the_smallest_block(self):
+        self.assertIn("DATA ELECTRONIC DEVICES\n  Block:   8C:1F:64:AF:A (MA-S, 36 bits)",
+                      self.lookup("8C:1F:64:AF:A1:23"))
+        self.assertIn("Avant Technologies\n", self.lookup("40:D8:55:0D:71:23"))
+        self.assertIn("SYNERGY SYSTEMS\n  Block:   C8:5C:E2:7 (MA-M, 28 bits)", self.lookup("C8:5C:E2:7F:12:34"))
+        self.assertNotIn("IEEE", self.lookup("C8:5C:E2:7F:12:34"))
+
+    def test_lookup_of_a_divided_block(self):
+        self.assertIn("Enter the full address", self.lookup("8C:1F:64"))
+        output = self.lookup("8C:1F:64:00:00:00")
+        self.assertIn("IEEE Registration Authority", output)
+        self.assertNotIn("Enter the full address", output)
+
+    def test_lookup_shows_every_owner(self):
+        output = self.lookup("08:00:30:00:00:01")
+        self.assertIn("NETWORK RESEARCH CORPORATION\n", output)
+        self.assertIn("CERN\n", output)
+
+    def test_lookup_of_special_addresses(self):
+        self.assertIn("Private", self.lookup("11:11:11:00:00:00"))
+        self.assertIn("ACCE", self.lookup("EA:27:01:00:00:00"))
+        self.assertIn("ICANN", self.lookup("01:00:5E:00:00:FB"))  # multicast
+        self.assertIn("locally administered", self.lookup("DA:A1:19:00:00:00", code=1))
+        self.assertEqual(self.lookup("AC:DE:48:00:00:00", code=1), "AC:DE:48:00:00:00 is not registered.\n")
+
+    def test_lookup_cleans_the_data(self):
+        self.assertTrue(self.lookup("00:00:5E").startswith('The "ICANN" Team [31m\n'))
+
+    def test_lookup_needs_every_file(self):
+        self.run_tool()
+        os.remove(os.path.join(self.directory, "oui36.csv"))
+        result = self.run_tool("--lookup", "28:6F:B9:12:34:56")
+        self.assertEqual(result.returncode, 2, result)
+        self.assertIn("oui36.csv: missing or damaged", result.stderr)
+
     def test_reports_the_version_it_sends(self):
         result = self.run_tool("--version")
         self.assertEqual(result.returncode, 0)
