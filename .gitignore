@@ -50,3 +50,14 @@ modules.order
 Module.symvers
 Mkfile.old
 dkms.conf
+
+# Program and downloaded files
+/ieee_oui_downloader
+/*.csv
+*.part
+
+# Coverage and test output
+*.gcda
+*.gcno
+*.gcov
+__pycache__/

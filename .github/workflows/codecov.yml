@@ -1,17 +1,40 @@
-name: Workflow for Codecov example-c
-on: [push, pull_request]
+name: Build and Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
 jobs:
-  run-gcc:
+  test:
+    name: Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CFLAGS: -std=c11 -Wall -Wextra -Wpedantic -Werror
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
       - name: Install libcurl
-        run: sudo apt-get install -y libcurl4-openssl-dev
-      - name: Compile code
-        run: gcc -fprofile-arcs -ftest-coverage -O0 -o ieee_oui_downloader ieee_oui_downloader.c -lcurl
-      - name: Run tests
-        run: ./ieee_oui_downloader
+        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
+
+      - name: Test with memory checks
+        run: |
+          gcc $CFLAGS -g -fsanitize=address,undefined -o /tmp/downloader_asan ieee_oui_downloader.c -lcurl
+          python3 tests/test_downloader.py /tmp/downloader_asan
+
+      - name: Test with coverage
+        run: |
+          gcc $CFLAGS --coverage -O0 -o ieee_oui_downloader ieee_oui_downloader.c -lcurl
+          python3 tests/test_downloader.py ./ieee_oui_downloader
+
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v4
         env:
