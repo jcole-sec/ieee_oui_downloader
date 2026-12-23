@@ -159,6 +159,13 @@ static int replace_file(const char *from, const char *to) {
 // servers, false for lasting problems such as a missing file or a bad certificate
 static int is_temporary(CURL *curl, CURLcode res) {
     long status = 0;
+    // The answer of the server decides, if there was one. Some versions of libcurl, such as
+    // the one in macOS, report an HTTP error over HTTP/2 as a failed connection.
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    if(status >= 400) {
+        return status == 408 || status == 429 || status == 500 || status == 502 ||
+               status == 503 || status == 504;
+    }
     switch(res) {
         case CURLE_COULDNT_RESOLVE_HOST:
         case CURLE_COULDNT_CONNECT:
@@ -169,10 +176,6 @@ static int is_temporary(CURL *curl, CURLcode res) {
         case CURLE_GOT_NOTHING:
         case CURLE_PARTIAL_FILE:
             return 1;
-        case CURLE_HTTP_RETURNED_ERROR:
-            curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-            return status == 408 || status == 429 || status == 500 || status == 502 ||
-                   status == 503 || status == 504;
         default:
             return 0;
     }
