@@ -1,0 +1,133 @@
+name: Build and Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version change (none releases the version already in the source)
+        type: choice
+        options: [none, patch, minor, major]
+        default: patch
+      dry_run:
+        description: Build and verify only, without publishing
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Test and build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-22.04 # an older glibc keeps the binary usable on more systems
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set version
+        id: version
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          current=$(sed -n 's/^#define VERSION "\(.*\)"$/\1/p' ieee_oui_downloader.c)
+          [[ "$current" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || { echo "::error::Unexpected version '$current'"; exit 1; }
+          major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]} patch=${BASH_REMATCH[3]}
+          case "$BUMP" in
+            none) version=$current ;;
+            patch) version=$major.$minor.$((patch + 1)) ;;
+            minor) version=$major.$((minor + 1)).0 ;;
+            major) version=$((major + 1)).0.0 ;;
+            *) echo "::error::Unknown bump '$BUMP'"; exit 1 ;;
+          esac
+          sed -i "s/^#define VERSION \".*\"$/#define VERSION \"$version\"/" ieee_oui_downloader.c
+          if [ -n "$(git ls-remote --tags origin "refs/tags/v$version")" ]; then
+            echo "::error::v$version already exists. Choose patch, minor or major."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Version: **$version** (bump: $BUMP)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install libcurl
+        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
+
+      - name: Build
+        run: |
+          mkdir dist
+          gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -D_FORTIFY_SOURCE=2 -fstack-protector-strong \
+            -fPIE -pie -Wl,-z,relro,-z,now -s -o dist/ieee_oui_downloader ieee_oui_downloader.c -lcurl
+
+      - name: Test and verify version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          python3 tests/test_downloader.py dist/ieee_oui_downloader
+          test "$(dist/ieee_oui_downloader --version)" = "ieee_oui_downloader $VERSION"
+          cp ieee_oui_downloader.c dist/
+          cd dist && sha256sum ieee_oui_downloader | tee ieee_oui_downloader.sha256
+
+      - name: Upload build
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: build
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download build
+        uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+
+      - name: Verify checksum
+        working-directory: dist
+        run: sha256sum --check ieee_oui_downloader.sha256
+
+      # The push is rejected if main has moved since the build started, so the tag
+      # always points at the source that was tested
+      - name: Commit version and push tag
+        env:
+          AUTHOR: ${{ github.actor }}
+          AUTHOR_ID: ${{ github.actor_id }}
+        run: |
+          git config user.name "$AUTHOR"
+          git config user.email "$AUTHOR_ID+$AUTHOR@users.noreply.github.com"
+          mv dist/ieee_oui_downloader.c ieee_oui_downloader.c
+          git add ieee_oui_downloader.c
+          git diff --cached --quiet || git commit -m "Release v$VERSION"
+          git tag "v$VERSION"
+          git push --atomic origin HEAD:refs/heads/main "refs/tags/v$VERSION"
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" dist/ieee_oui_downloader dist/ieee_oui_downloader.sha256 \
+            --verify-tag --title "v$VERSION" --generate-notes

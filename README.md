@@ -30,6 +30,12 @@ To download from a mirror with the same layout:
 ./ieee_oui_downloader --base-url https://mirror.example.com
 ```
 
+Publish a release (tests, builds and publishes from `main`; `bump` is none, patch, minor or major):
+```
+gh workflow run release.yml -f bump=patch
+gh workflow run release.yml -f bump=patch -f dry_run=true
+```
+
 Test (uses a local server, needs Python 3):
 ```
 python3 tests/test_downloader.py ./ieee_oui_downloader
