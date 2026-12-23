@@ -25,10 +25,10 @@ defaults:
     shell: bash
 
 jobs:
-  build:
-    name: Test and build
+  version:
+    name: Set version
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-22.04 # an older glibc keeps the binary usable on more systems
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -70,54 +70,107 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Version: **$version** (bump: $BUMP)" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Install libcurl
+      - name: Upload source
+        uses: actions/upload-artifact@v7
+        with:
+          name: source
+          path: ieee_oui_downloader.c
+          if-no-files-found: error
+
+  build:
+    name: Test and build (${{ matrix.system }})
+    needs: version
+    strategy:
+      matrix:
+        include:
+          - system: Linux
+            runner: ubuntu-22.04 # an older glibc keeps the binary usable on more systems
+            program: ieee_oui_downloader
+            shell: bash
+          - system: macOS
+            runner: macos-latest
+            program: ieee_oui_downloader-macos
+            shell: bash
+          - system: Windows
+            runner: windows-latest
+            program: ieee_oui_downloader.exe
+            shell: msys2 {0}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download source with the new version
+        uses: actions/download-artifact@v8
+        with:
+          name: source
+
+      - name: Install libcurl (Linux)
+        if: matrix.system == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
 
-      - name: Build
-        run: |
-          mkdir dist
-          gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -D_FORTIFY_SOURCE=2 -fstack-protector-strong \
-            -fPIE -pie -Wl,-z,relro,-z,now -s -o dist/ieee_oui_downloader ieee_oui_downloader.c -lcurl
+      - name: Install the compiler and libcurl (Windows)
+        if: matrix.system == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          pacboy: gcc:p curl-winssl:p pkgconf:p python:p
 
-      - name: Test and verify version
+      - name: Build and test
+        run: bash .github/scripts/build.sh dist
+
+      - name: Verify version
         env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          python3 tests/test_downloader.py dist/ieee_oui_downloader
-          test "$(dist/ieee_oui_downloader --version)" = "ieee_oui_downloader $VERSION"
-          cp ieee_oui_downloader.c dist/
-          cd dist && sha256sum ieee_oui_downloader | tee ieee_oui_downloader.sha256
+          PROGRAM: ${{ matrix.program }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: test "$("dist/$PROGRAM" --version | tr -d '\r')" = "ieee_oui_downloader $VERSION"
 
       - name: Upload build
         uses: actions/upload-artifact@v7
         with:
-          name: dist
-          path: dist
+          name: program-${{ matrix.system }}
+          path: |
+            dist/${{ matrix.program }}
+            dist/${{ matrix.program }}.sha256
           if-no-files-found: error
 
   publish:
     name: Publish release
-    needs: build
+    needs: [version, build]
     if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
     env:
-      VERSION: ${{ needs.build.outputs.version }}
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Download build
+      - name: Download source with the new version
         uses: actions/download-artifact@v8
         with:
-          name: dist
-          path: dist
+          name: source
 
-      - name: Verify checksum
+      - name: Download programs
+        uses: actions/download-artifact@v8
+        with:
+          pattern: program-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify checksums
         working-directory: dist
-        run: sha256sum --check ieee_oui_downloader.sha256
+        run: |
+          test "$(ls | wc -l)" = 6
+          sha256sum --check ./*.sha256
 
       # The push is rejected if main has moved since the build started, so the tag
       # always points at the source that was tested
@@ -128,7 +181,6 @@ jobs:
         run: |
           git config user.name "$AUTHOR"
           git config user.email "$AUTHOR_ID+$AUTHOR@users.noreply.github.com"
-          mv dist/ieee_oui_downloader.c ieee_oui_downloader.c
           git add ieee_oui_downloader.c
           git diff --cached --quiet || git commit -m "Release v$VERSION"
           git rev-parse --quiet --verify "refs/tags/v$VERSION" > /dev/null || git tag "v$VERSION"
@@ -138,7 +190,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          files=(dist/ieee_oui_downloader dist/ieee_oui_downloader.sha256)
+          files=(dist/*)
           # gh creates a draft, uploads the files and then publishes, so a failed run can leave a draft
           if [ "$(gh release view "v$VERSION" --json isDraft --jq .isDraft 2> /dev/null)" = true ]; then
             gh release upload "v$VERSION" "${files[@]}" --clobber

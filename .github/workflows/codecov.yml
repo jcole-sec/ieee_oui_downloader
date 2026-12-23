@@ -35,6 +35,9 @@ jobs:
           gcc $CFLAGS --coverage -O0 -o ieee_oui_downloader ieee_oui_downloader.c -lcurl
           python3 tests/test_downloader.py ./ieee_oui_downloader
 
+      - name: Test the release build
+        run: bash .github/scripts/build.sh /tmp/dist
+
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v4
         env:
@@ -56,6 +59,9 @@ jobs:
             -o ieee_oui_downloader ieee_oui_downloader.c -lcurl
           python3 tests/test_downloader.py ./ieee_oui_downloader
 
+      - name: Test the release build
+        run: bash .github/scripts/build.sh dist
+
   windows:
     name: Tests (Windows)
     runs-on: windows-latest
@@ -73,9 +79,7 @@ jobs:
         uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
-          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-curl mingw-w64-ucrt-x86_64-python
+          pacboy: gcc:p curl-winssl:p pkgconf:p python:p
 
-      - name: Build and test
-        run: |
-          gcc -std=c11 -Wall -Wextra -Wpedantic -Werror -o ieee_oui_downloader.exe ieee_oui_downloader.c -lcurl
-          python tests/test_downloader.py ./ieee_oui_downloader.exe
+      - name: Test the release build
+        run: bash .github/scripts/build.sh dist
