@@ -5,13 +5,16 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <curl/curl.h>
 #ifdef _WIN32
+#include <sys/utime.h>
 #include <windows.h>
 #define process_id() ((unsigned long)GetCurrentProcessId())
 #define sleep_seconds(seconds) Sleep((DWORD)(seconds) * 1000)
 #else
 #include <unistd.h>
+#include <utime.h>
 #define process_id() ((unsigned long)getpid())
 #define sleep_seconds(seconds) (void)sleep((unsigned int)(seconds))
 #endif
@@ -97,6 +100,46 @@ static int is_registry_csv(const char *filename) {
     return length == sizeof(start) - 1 && strcmp(start, CSV_HEADER) == 0;
 }
 
+// Check whether the local copy has exactly the modification time and size that the
+// server reports. The comparison is made here rather than with If-Modified-Since,
+// because servers may also accept a newer local copy, such as an edited one.
+static int is_unchanged(CURL *curl, const char *url, const char *filename) {
+    struct stat info;
+    long status = 0;
+    long modified = -1;
+    curl_off_t size = -1;
+    if(!is_registry_csv(filename) || stat(filename, &info) != 0) {
+        return 0;
+    }
+    // Request only the headers
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_NOBODY, 1L);
+    CURLcode res = curl_easy_perform(curl);
+    curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
+    if(res != CURLE_OK) {
+        return 0;
+    }
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    curl_easy_getinfo(curl, CURLINFO_FILETIME, &modified);
+    curl_easy_getinfo(curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &size);
+    return status == 200 && modified >= 0 && info.st_mtime == modified && info.st_size == size;
+}
+
+// Give the file the server's modification time, so the next run can tell whether it
+// changed. Without it the next run just downloads the file again.
+static void copy_server_time(CURL *curl, const char *filename) {
+    long modified = -1;
+    if(curl_easy_getinfo(curl, CURLINFO_FILETIME, &modified) == CURLE_OK && modified >= 0) {
+#ifdef _WIN32
+        struct _utimbuf times = {modified, modified};
+        (void)_utime(filename, &times);
+#else
+        struct utimbuf times = {modified, modified};
+        (void)utime(filename, &times);
+#endif
+    }
+}
+
 // Replace a file in one step, so the old copy survives if this fails
 static int replace_file(const char *from, const char *to) {
 #ifdef _WIN32
@@ -175,11 +218,13 @@ static int download_once(CURL *curl, const char *url, const char *filename, long
         perror(partial);
     } else if(!is_registry_csv(partial)) {
         (void)fprintf(stderr, "%s: the server did not return an IEEE registry file\n", filename);
-    } else if(replace_file(partial, filename) != 0) {
-        (void)fprintf(stderr, "%s: could not replace the existing file\n", filename);
     } else {
-        partial_exists = 0;
-        return 0;
+        copy_server_time(curl, partial);
+        if(replace_file(partial, filename) == 0) {
+            partial_exists = 0;
+            return 0;
+        }
+        (void)fprintf(stderr, "%s: could not replace the existing file\n", filename);
     }
 
     (void)remove(partial);
@@ -220,6 +265,7 @@ static CURL *create_session(void) {
     curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+    curl_easy_setopt(curl, CURLOPT_FILETIME, 1L);
     // Never follow a redirect to an unencrypted or non-HTTP address
 #if LIBCURL_VERSION_NUM >= 0x075500
     curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
@@ -239,17 +285,24 @@ int main(int argc, char *argv[]) {
     const char *base_url = DEFAULT_BASE_URL;
     int count = sizeof(registries) / sizeof(registries[0]);
     int failed = 0;
+    int current = 0;
+    int force = 0;
     int max_attempts = MAX_ATTEMPTS;
 
     if(argc == 2 && strcmp(argv[1], "--version") == 0) {
         (void)printf("ieee_oui_downloader %s\n", VERSION);
         return 0;
     }
-    if(argc == 3 && strcmp(argv[1], "--base-url") == 0) {
-        base_url = argv[2];
-    } else if(argc != 1) {
-        (void)fprintf(stderr, "Usage: %s [--base-url URL | --version]\n", argv[0]);
-        return 2;
+    for(int i = 1; i < argc; i++) {
+        if(strcmp(argv[i], "--force") == 0) {
+            force = 1;
+        } else if(strcmp(argv[i], "--base-url") == 0 && i + 1 < argc) {
+            base_url = argv[++i];
+        } else {
+            (void)fprintf(stderr, "Usage: %s [--force] [--base-url URL]\n       %s --version\n",
+                          argv[0], argv[0]);
+            return 2;
+        }
     }
 
     // The registry paths start with a slash
@@ -283,6 +336,11 @@ int main(int argc, char *argv[]) {
             failed = count;
             break;
         }
+        if(!force && is_unchanged(curl, url, registries[i].filename)) {
+            (void)printf("%s is already up to date.\n", registries[i].filename);
+            current++;
+            continue;
+        }
         (void)printf("Downloading %s...\n", url);
         (void)fflush(stdout);
         failed += download_file(curl, url, registries[i].filename, &max_attempts);
@@ -296,6 +354,10 @@ int main(int argc, char *argv[]) {
                 failed, count);
         return 1;
     }
-    (void)printf("All files downloaded successfully.\n");
+    if(current == count) {
+        (void)printf("All files are already up to date.\n");
+    } else {
+        (void)printf("All files downloaded successfully.\n");
+    }
     return 0;
 }
