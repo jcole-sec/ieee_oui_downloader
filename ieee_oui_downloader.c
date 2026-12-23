@@ -1,8 +1,17 @@
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <curl/curl.h>
 #ifdef _WIN32
 #include <windows.h>
+#define process_id() ((unsigned long)GetCurrentProcessId())
+#else
+#include <unistd.h>
+#define process_id() ((unsigned long)getpid())
 #endif
 
 #define VERSION "1.1.0"
@@ -24,6 +33,50 @@ static const struct Registry registries[] = {
     {"/oui28/mam.csv", "mam.csv"},
     {"/oui36/oui36.csv", "oui36.csv"},
 };
+
+// The temporary file being written, removed if the run is interrupted
+static char partial[256];
+static volatile sig_atomic_t partial_exists = 0;
+
+#ifndef _WIN32
+static void handle_interrupt(int signal_number) {
+    if(partial_exists) {
+        (void)unlink(partial);
+    }
+    // Stop the way the signal normally would
+    (void)signal(signal_number, SIG_DFL);
+    (void)raise(signal_number);
+}
+
+static void remove_partial_on(int signal_number) {
+    // Keep ignoring signals that the caller chose to ignore, as nohup does
+    if(signal(signal_number, handle_interrupt) == SIG_IGN) {
+        (void)signal(signal_number, SIG_IGN);
+    }
+}
+#endif
+
+// Create a temporary file that no other run is using, and store its name in partial
+static FILE *create_partial(const char *filename) {
+    for(int attempt = 0; attempt < 100; attempt++) {
+        int length = snprintf(partial, sizeof(partial), "%s.%lu-%d.part", filename, process_id(), attempt);
+        if(length < 0 || (size_t)length >= sizeof(partial)) {
+            (void)fprintf(stderr, "%s: the file name is too long\n", filename);
+            return NULL;
+        }
+        // "x" fails if the file exists. Process ids can repeat across containers.
+        FILE *file = fopen(partial, "wbx");
+        if(file) {
+            partial_exists = 1;
+            return file;
+        }
+        if(errno != EEXIST) {
+            break;
+        }
+    }
+    perror(partial);
+    return NULL;
+}
 
 // Check that the file starts with the expected CSV header
 static int is_registry_csv(const char *filename) {
@@ -50,17 +103,10 @@ static int replace_file(const char *from, const char *to) {
 // Download to a temporary file and replace the output only once it is verified,
 // so a failed download never damages an existing file. Returns 0 on success.
 static int download_file(CURL *curl, const char *url, const char *filename) {
-    char partial[256];
     char error[CURL_ERROR_SIZE] = "";
 
-    int length = snprintf(partial, sizeof(partial), "%s.part", filename);
-    if(length < 0 || (size_t)length >= sizeof(partial)) {
-        (void)fprintf(stderr, "%s: the file name is too long\n", filename);
-        return 1;
-    }
-    FILE *file = fopen(partial, "wb");
+    FILE *file = create_partial(filename);
     if(!file) {
-        perror(partial);
         return 1;
     }
 
@@ -83,10 +129,12 @@ static int download_file(CURL *curl, const char *url, const char *filename) {
     } else if(replace_file(partial, filename) != 0) {
         (void)fprintf(stderr, "%s: could not replace the existing file\n", filename);
     } else {
+        partial_exists = 0;
         return 0;
     }
 
     (void)remove(partial);
+    partial_exists = 0;
     return 1;
 }
 
@@ -135,6 +183,12 @@ int main(int argc, char *argv[]) {
     while(base_length > 0 && base_url[base_length - 1] == '/') {
         base_length--;
     }
+
+#ifndef _WIN32
+    remove_partial_on(SIGINT);
+    remove_partial_on(SIGTERM);
+    remove_partial_on(SIGHUP);
+#endif
 
     if(curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
         (void)fprintf(stderr, "Could not initialize libcurl\n");
