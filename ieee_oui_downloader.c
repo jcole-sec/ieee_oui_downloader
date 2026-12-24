@@ -23,7 +23,7 @@
 #define sleep_seconds(seconds) (void)sleep((unsigned int)(seconds))
 #endif
 
-#define VERSION "1.4.0"
+#define VERSION "1.5.0"
 #define DEFAULT_BASE_URL "https://standards-oui.ieee.org"
 // IEEE rejects requests with a generic libcurl user agent (HTTP 418)
 #define USER_AGENT "ieee_oui_downloader/" VERSION " (+https://github.com/jcole-sec/ieee_oui_downloader)"
